@@ -23,6 +23,7 @@ UTC_OFFSET = int(os.getenv("UTC_OFFSET", "2"))        # твій часовий 
 DIGEST_HOUR = int(os.getenv("DIGEST_HOUR", "9"))      # година щоденного підсумку (за твоїм часом)
 CONC = int(os.getenv("CONC", "8"))                   # одночасних запитів (менше = стабільніше)
 CHUNK = 200
+PROXY = os.getenv("PROXY") or None                    # необов'язково: http://user:pass@host:port (якщо IP хостингу заблоковано t.me)
 RPS = float(os.getenv("RPS", "15"))                   # максимум запитів на секунду до t.me (менше = менше шансів на блок)
 SCAN_LIMIT = int(os.getenv("SCAN_LIMIT", "600000"))
 STOP_AFTER_EMPTY = int(os.getenv("STOP_AFTER_EMPTY", "20000"))   # запасний варіант, якщо не вдалось визначити останній номер
@@ -160,8 +161,9 @@ async def gate():
 
 
 def penalize(retry_after=None):
-    global _cool_until, _strikes
+    global _cool_until, _strikes, _rps_cur
     _strikes += 1
+    _rps_cur = max(2.0, _rps_cur / 2)        # при ліміті автоматично вдвічі знижуємо швидкість
     sec = retry_after if retry_after else min(5 * 2 ** min(_strikes, 5), 120)
     _cool_until = max(_cool_until, time.monotonic() + sec)
 
@@ -171,6 +173,8 @@ def throttled():
 
 
 _next_slot = 0.0
+_rps_cur = RPS
+_ok = 0
 _canary_ok = 0.0
 _canary_lock = asyncio.Lock()
 
@@ -180,7 +184,7 @@ async def pace():
     global _next_slot
     now = time.monotonic()
     t = max(now, _next_slot)
-    _next_slot = t + 1 / RPS
+    _next_slot = t + 1 / _rps_cur
     if t > now:
         await asyncio.sleep(t - now)
 
@@ -194,7 +198,7 @@ async def blocked(col):
             return False
         s = await session()
         try:
-            async with s.get(link(col, 1), timeout=aiohttp.ClientTimeout(total=20)) as r:
+            async with s.get(link(col, 1), timeout=aiohttp.ClientTimeout(total=20), proxy=PROXY) as r:
                 if r.status == 200 and parse_gift(await r.text(), 1) is not None:
                     _canary_ok = time.monotonic() + 5
                     return False
@@ -232,13 +236,13 @@ def parse_gift(text, num=None):
 
 async def fetch_gift(col, num):
     """dict — існує; None — немає; 'error' — збій мережі/ліміт (треба повторити)."""
-    global _strikes
+    global _strikes, _rps_cur, _ok
     s = await session()
     for attempt in range(6):
         await gate()
         await pace()
         try:
-            async with s.get(link(col, num), timeout=aiohttp.ClientTimeout(total=20)) as r:
+            async with s.get(link(col, num), timeout=aiohttp.ClientTimeout(total=20), proxy=PROXY) as r:
                 st = r.status
                 if st in (403, 429) or st >= 500:
                     ra = r.headers.get("Retry-After")
@@ -250,8 +254,12 @@ async def fetch_gift(col, num):
         except Exception:
             await asyncio.sleep(1 + attempt)
             continue
-        _strikes = 0
         g = parse_gift(text, num)
+        if g is not None:
+            _strikes = 0
+            _ok += 1
+            if _ok % 100 == 0:
+                _rps_cur = min(RPS, _rps_cur * 1.2)
         if g is None and num != 1 and await blocked(col):
             penalize()                         # сторінка без даних, але й №1 без даних — це ліміт t.me, а не «немає»
             continue
@@ -402,7 +410,8 @@ def home_view():
 
 def progress_text(slug, sn):
     """sn = (frontier, pos, found, done). Етап 1: сканування, етап 2: повторна перевірка порожніх."""
-    wait = "\n⏸ t.me обмежив запити, чекаю і продовжу сам" if throttled() else ""
+    wait = (f"\n⏸ t.me обмежив запити, чекаю і продовжу сам (швидкість знижено до {_rps_cur:.1f}/с)"
+            if throttled() else (f"\n🐢 Швидкість: {_rps_cur:.1f} запитів/с" if _rps_cur < RPS else ""))
     if kv_get(f"phase:{slug}") == "verify" or (sn[3] and not kv_get(f"verified:{slug}")):
         vp = kv_get(f"vprog:{slug}")
         if vp:
@@ -856,7 +865,7 @@ async def diag(m: Message, command: CommandObject):
     col, num = parts[0], int(parts[1])
     try:
         s = await session()
-        async with s.get(link(col, num), timeout=aiohttp.ClientTimeout(total=20)) as r:
+        async with s.get(link(col, num), timeout=aiohttp.ClientTimeout(total=20), proxy=PROXY) as r:
             status, url, text = r.status, str(r.url), await r.text()
         keys = [TAG.sub("", k).strip() for k, _ in ROW.findall(text)]
         title = re.search(r"<title>(.*?)</title>", text, re.S)
@@ -870,7 +879,8 @@ async def diag(m: Message, command: CommandObject):
                f"og:title: {esc(ogt.group(1) if ogt else '-')}\n"
                f"Розпізнано як: {'існує' if res else 'НЕ існує'}\n"
                f"Випущено (зі сторінки): {res.get('issued') if res else '-'}\n"
-               f"t.me обмежує запити зараз: {'ТАК' if blk else 'ні'}\n\n{esc(body)}")
+               f"t.me обмежує запити зараз: {'ТАК' if blk else 'ні'}\n"
+               f"Поточна швидкість: {_rps_cur:.1f} з {RPS:.0f} запитів/с\n\n{esc(body)}")
     except Exception as e:
         out = f"🛠 Помилка запиту: {esc(repr(e))}"
     await send(m.bot, m.chat.id, out[:3900])
