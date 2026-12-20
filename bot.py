@@ -21,7 +21,7 @@ DB_PATH = os.getenv("DB_PATH") or ("/data/gifts.db" if os.path.isdir("/data") el
 OWNER_ID = int(os.getenv("OWNER_ID", "0"))            # 0 = доступний усім; інакше лише цей Telegram ID
 UTC_OFFSET = int(os.getenv("UTC_OFFSET", "2"))        # твій часовий пояс відносно UTC
 DIGEST_HOUR = int(os.getenv("DIGEST_HOUR", "9"))      # година щоденного підсумку (за твоїм часом)
-CONC = int(os.getenv("CONC", "40"))
+CONC = int(os.getenv("CONC", "15"))
 CHUNK = 200
 SCAN_LIMIT = int(os.getenv("SCAN_LIMIT", "1000000"))
 STOP_AFTER_EMPTY = int(os.getenv("STOP_AFTER_EMPTY", "20000"))
@@ -32,6 +32,7 @@ PAGE = 6
 NEW_HOURS = int(os.getenv("NEW_HOURS", "36"))     # скільки годин NFT вважається «новою»
 MODES = {"fast": 10, "slow": 3600}
 SEM = asyncio.Semaphore(CONC)
+VSEM = asyncio.Semaphore(8)   # повільніша перевірка прогалин
 
 GIFTS = {
     "Ice Cream": "IceCream", "Plush Pepe": "PlushPepe", "Durov's Cap": "DurovsCap",
@@ -122,7 +123,7 @@ async def fetch_gift(col, num):
     for attempt in range(3):
         try:
             async with s.get(link(col, num), timeout=aiohttp.ClientTimeout(total=15)) as r:
-                if r.status == 429:
+                if r.status in (403, 429) or r.status >= 500:
                     await asyncio.sleep(5 * (attempt + 1))
                     continue
                 if r.status != 200:
@@ -249,7 +250,8 @@ def gift_view(slug):
         [B(text="⛔ Не стежити" if w else "👀 Стежити за новими", callback_data=f"watch:{slug}")],
         [B(text="🆕 Нові тут", callback_data=f"cn:{slug}"), B(text="🔗 Колекція", url=link(slug, 1))],
         [B(text="🔢 Ввести номер", callback_data=f"num:{slug}"), B(text="🔄 Оновити", callback_data=f"col:{slug}")],
-        [B(text="🗂 Запам'ятані номери", callback_data=f"nums:{slug}")],
+        [B(text="🗂 Запам'ятані номери", callback_data=f"nums:{slug}")] + (
+            [B(text="♻️ Пересканувати", callback_data=f"rescan:{slug}")] if w else []),
         [B(text="⬅️ Назад", callback_data="home")],
     ]
     return text, KB(inline_keyboard=rows)
@@ -451,6 +453,31 @@ async def check_new(bot, col):
         await bump_menu(bot)
 
 
+async def verify_holes(col):
+    """Повільно перевіряє ще раз усі порожні клітинки нижче найбільшого номера (захист від хибних «немає»)."""
+    have = {r[0] for r in db.execute("SELECT num FROM known WHERE col=?", (col,))}
+    mx = max(have) if have else 0
+    holes = [n for n in range(1, mx + 1) if n not in have]
+
+    async def one(n):
+        async with VSEM:
+            g = await fetch_gift(col, n)
+            if g is None:
+                await asyncio.sleep(1)
+                g = await fetch_gift(col, n)
+            return n, g
+
+    added = 0
+    for i in range(0, len(holes), CHUNK):
+        res = await asyncio.gather(*(one(n) for n in holes[i:i + CHUNK]))
+        hit = [(col, n) for n, g in res if isinstance(g, dict)]
+        if hit:
+            db.executemany("INSERT OR IGNORE INTO known VALUES(?,?)", hit)
+            db.commit()
+            added += len(hit)
+    return added
+
+
 async def snapshot_loop(bot):
     """Повне сканування 1..SCAN_LIMIT: запам'ятовує, які номери існують. Продовжується після перезапуску."""
     async def one(col, n):
@@ -460,7 +487,24 @@ async def snapshot_loop(bot):
     while True:
         row = db.execute("SELECT col, frontier, pos, found FROM snap WHERE done=0 LIMIT 1").fetchone()
         if not row:
-            await asyncio.sleep(5)
+            # старі збережені дані могли містити хибні «порожні» клітинки: перевіряємо їх один раз автоматично
+            todo = [r[0] for r in db.execute("SELECT col FROM snap WHERE done=1").fetchall()
+                    if not kv_get(f"verified:{r[0]}")]
+            if todo:
+                col = todo[0]
+                added = await verify_holes(col)
+                total = db.execute("SELECT COUNT(*) FROM known WHERE col=?", (col,)).fetchone()[0]
+                mx = db.execute("SELECT MAX(num) FROM known WHERE col=?", (col,)).fetchone()[0] or 0
+                db.execute("UPDATE snap SET found=? WHERE col=?", (total, col))
+                db.execute("UPDATE watch SET last=? WHERE col=?", (mx, col))
+                db.commit()
+                kv_set(f"verified:{col}", 1)
+                if added:
+                    await push(bot, f"🔧 <b>{esc(NAME.get(col, col))}</b>: виправив дані, тепер запам'ятано "
+                                    f"<b>{total}</b> NFT (знайшов ще {added}).")
+                    await bump_menu(bot)
+            else:
+                await asyncio.sleep(5)
             continue
         col, frontier, pos, found = row
         cancelled = False
@@ -494,6 +538,10 @@ async def snapshot_loop(bot):
             db.commit()
         if cancelled:
             continue
+        found += await verify_holes(col)
+        kv_set(f"verified:{col}", 1)
+        if not db.execute("SELECT 1 FROM snap WHERE col=?", (col,)).fetchone():
+            continue
         db.execute("UPDATE snap SET done=1, pos=?, found=? WHERE col=?", (pos, found, col))
         mx = db.execute("SELECT MAX(num) FROM known WHERE col=?", (col,)).fetchone()[0] or 0
         db.execute("UPDATE watch SET last=? WHERE col=?", (mx, col))
@@ -509,6 +557,8 @@ async def watcher_loop(bot):
     while True:
         cols = db.execute("SELECT w.col FROM watch w JOIN snap s ON s.col=w.col WHERE s.done=1").fetchall()
         for (col,) in cols:
+            if not kv_get(f"verified:{col}"):
+                continue
             try:
                 await check_new(bot, col)
             except Exception as e:
@@ -650,6 +700,14 @@ async def router(c: CallbackQuery):
         await show(filter_view(chat))
     elif d.startswith("arc:"):
         await show(monitor_view(chat, int(d[4:]), True))
+    elif d.startswith("rescan:"):
+        slug = d[7:]
+        for t in ("known", "snap"):
+            db.execute(f"DELETE FROM {t} WHERE col=?", (slug,))
+        db.execute("INSERT OR REPLACE INTO snap VALUES(?,?,?,?,?)", (slug, SCAN_LIMIT, 0, 0, 0))
+        db.commit()
+        await ack("Пересканую з нуля…")
+        await show(gift_view(slug))
     elif d.startswith("nums:"):
         await show(nums_view(d[5:]))
     elif d == "watchall":
