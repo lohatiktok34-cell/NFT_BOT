@@ -122,9 +122,10 @@ def max_known(col):
 
 def reset_col(slug, unwatch=False):
     """Повністю стирає запам'ятане для подарунка (і всі службові позначки)."""
+    _issued.pop(slug, None)
     for t in ("known", "snap"):
         db.execute(f"DELETE FROM {t} WHERE col=?", (slug,))
-    for k in ("verified", "phase", "vprog", "empty", "est", "holes_ts", "off"):
+    for k in ("verified", "phase", "vprog", "empty", "est", "issued", "holes_ts", "off"):
         db.execute("DELETE FROM kv WHERE k=?", (f"{k}:{slug}",))
     if unwatch:
         db.execute("DELETE FROM watch WHERE col=?", (slug,))
@@ -176,6 +177,24 @@ def throttled():
 
 
 _next_slot = 0.0
+_issued = {}     # col -> скільки NFT випущено (зі сторінки); номери до цього числа МАЮТЬ існувати
+
+
+def tries_needed(col, num):
+    """Скільки порожніх відповідей підряд треба, щоб повірити, що номера немає.
+    Номери в межах «випущено» мають існувати, тому порожню відповідь перепитуємо."""
+    if col not in _issued:
+        _issued[col] = int(kv_get(f"issued:{col}", 0) or 0)
+    iss = _issued[col]
+    if not iss:
+        return 4
+    if num <= iss:
+        return 5
+    if num <= iss + MARGIN:
+        return 2
+    return 1
+
+
 _rps_cur = RPS
 _ok = 0
 _canary_ok = 0.0
@@ -200,13 +219,15 @@ async def blocked(col):
         if time.monotonic() < _canary_ok:
             return False
         s = await session()
-        try:
-            async with s.get(link(col, 1), timeout=aiohttp.ClientTimeout(total=20), proxy=PROXY) as r:
-                if r.status == 200 and parse_gift(await r.text(), 1) is not None:
-                    _canary_ok = time.monotonic() + 5
-                    return False
-        except Exception:
-            pass
+        for i in range(4):                      # t.me інколи віддає порожню сторінку навіть для №1, тому кілька спроб
+            try:
+                async with s.get(link(col, 1), timeout=aiohttp.ClientTimeout(total=20), proxy=PROXY) as r:
+                    if r.status == 200 and parse_gift(await r.text(), 1) is not None:
+                        _canary_ok = time.monotonic() + 5
+                        return False
+            except Exception:
+                pass
+            await asyncio.sleep(0.5 * (i + 1))
         return True
 
 
@@ -241,7 +262,8 @@ async def fetch_gift(col, num):
     """dict — існує; None — немає; 'error' — збій мережі/ліміт (треба повторити)."""
     global _strikes, _rps_cur, _ok
     s = await session()
-    for attempt in range(6):
+    misses = 0
+    for attempt in range(12):
         await gate()
         await pace()
         try:
@@ -263,9 +285,15 @@ async def fetch_gift(col, num):
             _ok += 1
             if _ok % 100 == 0:
                 _rps_cur = min(RPS, _rps_cur * 1.2)
-        if g is None and num != 1 and await blocked(col):
-            penalize()                         # сторінка без даних, але й №1 без даних — це ліміт t.me, а не «немає»
-            continue
+        if g is None:
+            misses += 1
+            if misses < tries_needed(col, num):
+                await asyncio.sleep(0.3 * misses)      # порожня відповідь може бути збоєм t.me — перепитуємо
+                continue
+            if num != 1 and await blocked(col):
+                penalize()                             # навіть №1 без даних — це справді ліміт t.me
+                misses = 0
+                continue
         return g
     return "error"
 
@@ -279,6 +307,8 @@ async def find_max(col):
 
     g1 = await fetch_gift(col, 1)
     if isinstance(g1, dict) and g1.get("issued"):
+        _issued[col] = g1["issued"]
+        kv_set(f"issued:{col}", g1["issued"])
         return min(g1["issued"], SCAN_LIMIT)          # на сторінці є «Випущено X/Y» — точна кількість
     if not await alive(1):
         return 0
@@ -879,6 +909,16 @@ async def test_cmd(m: Message):
         except Exception as e:
             lines.append(f"MythMask-{n}: помилка {esc(type(e).__name__)}")
         await asyncio.sleep(1)
+    for n in (2, 7):
+        pat = ""
+        for _ in range(5):
+            try:
+                async with s.get(link("MythMask", n), timeout=aiohttp.ClientTimeout(total=20), proxy=PROXY) as r:
+                    pat += "✅" if parse_gift(await r.text(), n) is not None else "❌"
+            except Exception:
+                pat += "⚠️"
+            await asyncio.sleep(1)
+        lines.append(f"MythMask-{n}, 5 спроб підряд: {pat}")
     lines.append(f"Швидкість зараз: {_rps_cur:.1f} з {RPS:.0f} запитів/с")
     await send(m.bot, m.chat.id, "\n".join(lines))
 
