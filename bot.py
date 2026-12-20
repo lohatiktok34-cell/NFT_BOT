@@ -1,6 +1,6 @@
 """
-Telegram-бот моніторингу NFT-подарунків.
-Запуск:  BOT_TOKEN=xxx python bot.py
+Telegram-бот: стежить за НОВИМИ номерами обраних NFT-подарунків.
+Запуск: BOT_TOKEN=xxx python bot.py
 """
 import asyncio, html, os, re, sqlite3, time
 from datetime import datetime, timedelta
@@ -12,25 +12,29 @@ from aiogram.types import (CallbackQuery, InlineKeyboardButton,
                            InlineKeyboardMarkup, Message)
 
 TOKEN = os.environ["BOT_TOKEN"]
-DIGEST_HOUR = int(os.getenv("DIGEST_HOUR", "9"))   # година щоденного звіту (час сервера)
-CONCURRENCY = int(os.getenv("CONCURRENCY", "10"))  # паралельні запити
-RESCAN_BATCH = int(os.getenv("RESCAN_BATCH", "300"))  # скільки відомих подарунків перевіряти за цикл
-MODES = {"fast": 10, "slow": 3600}                 # пауза між циклами, сек
-DEFAULT_COLLECTIONS = ["IceCream"]                 # slug з посилання t.me/nft/<slug>-<номер>
+DB_PATH = os.getenv("DB_PATH", "gifts.db")
+DIGEST_HOUR = int(os.getenv("DIGEST_HOUR", "9"))
+LOOKAHEAD = int(os.getenv("LOOKAHEAD", "10"))   # скільки номерів вперед перевіряти за раз
+MODES = {"fast": 10, "slow": 3600}              # пауза між перевірками, сек
 
-db = sqlite3.connect("gifts.db")
+# назва в меню -> slug у посиланні t.me/nft/<slug>-<номер>
+GIFTS = {
+    "Ice Cream": "IceCream", "Plush Pepe": "PlushPepe", "Durov's Cap": "DurovsCap",
+    "Precious Peach": "PreciousPeach", "Signet Ring": "SignetRing", "Santa Hat": "SantaHat",
+    "Spiced Wine": "SpicedWine", "Snoop Dogg": "SnoopDogg", "Myth Mask": "MythMask",
+    "Mask": "Mask", "1 May": "1May", "Easter Egg": "EasterEgg", "Vice Cream": "ViceCream",
+    "Whip Cupcake": "WhipCupcake", "Lol Pop": "LolPop", "Butterfly": "Butterfly",
+    "Magic Cat": "MagicCat",
+}
+NAME = {v: k for k, v in GIFTS.items()}
+
+db = sqlite3.connect(DB_PATH)
 db.executescript("""
-CREATE TABLE IF NOT EXISTS gifts(
-  col TEXT, num INTEGER, owner TEXT, model TEXT, backdrop TEXT, symbol TEXT,
-  checked REAL, PRIMARY KEY(col, num));
-CREATE TABLE IF NOT EXISTS events(
-  ts REAL, col TEXT, num INTEGER, old TEXT, new TEXT);
+CREATE TABLE IF NOT EXISTS watch(col TEXT PRIMARY KEY, last INTEGER);
+CREATE TABLE IF NOT EXISTS events(ts REAL, col TEXT, num INTEGER, owner TEXT, model TEXT, backdrop TEXT, symbol TEXT);
 CREATE TABLE IF NOT EXISTS kv(k TEXT PRIMARY KEY, v TEXT);
 CREATE TABLE IF NOT EXISTS subs(chat_id INTEGER PRIMARY KEY);
-CREATE TABLE IF NOT EXISTS cols(slug TEXT PRIMARY KEY);
 """)
-for c in DEFAULT_COLLECTIONS:
-    db.execute("INSERT OR IGNORE INTO cols VALUES(?)", (c,))
 db.commit()
 
 
@@ -48,16 +52,25 @@ def link(col, num):
     return f"https://t.me/nft/{col}-{num}"
 
 
-# ---------- парсинг сторінки подарунка ----------
+# ---------- читання сторінки подарунка ----------
 ROW = re.compile(r"<tr>\s*<th[^>]*>(.*?)</th>\s*<td[^>]*>(.*?)</td>", re.S)
 TAG = re.compile(r"<[^>]+>")
+_session = None
 
 
-async def fetch_gift(session, col, num):
-    """Повертає dict або None, якщо подарунка з таким номером ще немає."""
+async def session():
+    global _session
+    if _session is None:
+        _session = aiohttp.ClientSession(headers={"User-Agent": "Mozilla/5.0"})
+    return _session
+
+
+async def fetch_gift(col, num):
+    """dict — подарунок існує; None — немає; 'error' — збій мережі."""
+    s = await session()
     for attempt in range(3):
         try:
-            async with session.get(link(col, num), timeout=aiohttp.ClientTimeout(total=15)) as r:
+            async with s.get(link(col, num), timeout=aiohttp.ClientTimeout(total=15)) as r:
                 if r.status == 429:
                     await asyncio.sleep(5 * (attempt + 1))
                     continue
@@ -75,82 +88,80 @@ async def fetch_gift(session, col, num):
         href = re.search(r'href="([^"]+)"', v)
         rows[key] = (html.unescape(TAG.sub("", v)).strip(), href.group(1) if href else None)
     if "model" not in rows:
-        return None  # сторінки не існує
+        return None
     owner = rows.get("owner")
+    owner_s = "невідомо"
     if owner:
-        name, href = owner
-        owner_s = f"{name} ({href})" if href else name
-    else:
-        owner_s = "невідомо"
+        owner_s = f"{owner[0]} ({owner[1]})" if owner[1] else owner[0]
     g = lambda k: rows.get(k, ("", None))[0]
     return {"owner": owner_s, "model": g("model"), "backdrop": g("backdrop"), "symbol": g("symbol")}
 
 
-def save(col, num, g):
-    old = db.execute("SELECT owner FROM gifts WHERE col=? AND num=?", (col, num)).fetchone()
-    now = time.time()
-    if old is None:
-        db.execute("INSERT INTO events VALUES(?,?,?,?,?)", (now, col, num, None, g["owner"]))
-    elif old[0] != g["owner"]:
-        db.execute("INSERT INTO events VALUES(?,?,?,?,?)", (now, col, num, old[0], g["owner"]))
-    db.execute("INSERT OR REPLACE INTO gifts VALUES(?,?,?,?,?,?,?)",
-               (col, num, g["owner"], g["model"], g["backdrop"], g["symbol"], now))
-    db.commit()
+async def exists(col, num):
+    return isinstance(await fetch_gift(col, num), dict)
 
 
-# ---------- сканер ----------
-async def scan_forward(session, col, sem):
-    """Іде від останнього запам'ятованого номера вперед, поки сторінки існують."""
-    last = int(kv_get(f"last:{col}", 0))
+async def find_frontier(col):
+    """Знаходить поточний найбільший номер (подвоєння + бінарний пошук). 0 = колекції немає."""
+    if not await exists(col, 1):
+        return 0
+    lo, hi = 1, 2
+    while hi <= 4_000_000 and await exists(col, hi):
+        lo, hi = hi, hi * 2
+    while hi - lo > 1:
+        mid = (lo + hi) // 2
+        if await exists(col, mid):
+            lo = mid
+        else:
+            hi = mid
+    # страховка: можливі пропуски біля краю
+    for n in range(lo + 1, lo + 6):
+        if await exists(col, n):
+            lo = n
+    return lo
+
+
+# ---------- стеження за новими номерами ----------
+async def notify(bot, text):
+    for (cid,) in db.execute("SELECT chat_id FROM subs").fetchall():
+        try:
+            await bot.send_message(cid, text, disable_web_page_preview=True)
+        except Exception as e:
+            print("send error", e)
+
+
+async def check_new(bot, col):
+    last = db.execute("SELECT last FROM watch WHERE col=?", (col,)).fetchone()[0]
     while True:
-        nums = range(last + 1, last + 1 + CONCURRENCY * 5)
-
-        async def one(n):
-            async with sem:
-                return n, await fetch_gift(session, col, n)
-
-        results = await asyncio.gather(*(one(n) for n in nums))
-        found = [(n, g) for n, g in results if isinstance(g, dict)]
-        if any(g == "error" for _, g in results) and not found:
+        nums = list(range(last + 1, last + 1 + LOOKAHEAD))
+        results = await asyncio.gather(*(fetch_gift(col, n) for n in nums))
+        advanced = False
+        for n, g in zip(nums, results):
+            if g == "error" or g is None:
+                break
+            db.execute("INSERT INTO events VALUES(?,?,?,?,?,?,?)",
+                       (time.time(), col, n, g["owner"], g["model"], g["backdrop"], g["symbol"]))
+            last = n
+            db.execute("UPDATE watch SET last=? WHERE col=?", (last, col))
+            db.commit()
+            advanced = True
+            await notify(bot, f"🆕 {NAME.get(col, col)} #{n}\nВласник: {g['owner']}\n"
+                              f"Модель: {g['model']}\nФон: {g['backdrop']}\nСимвол: {g['symbol']}\n{link(col, n)}")
+        if not advanced:
             return
-        for n, g in found:
-            save(col, n, g)
-        if not found:
-            return  # дійшли до кінця: далі подарунків ще немає
-        last = max(n for n, _ in found)
-        kv_set(f"last:{col}", last)
 
 
-async def rescan_known(session, col, sem):
-    """Перевіряє найдавніше перевірені подарунки: чи не змінився власник."""
-    rows = db.execute("SELECT num FROM gifts WHERE col=? ORDER BY checked ASC LIMIT ?",
-                      (col, RESCAN_BATCH)).fetchall()
-
-    async def one(n):
-        async with sem:
-            return n, await fetch_gift(session, col, n)
-
-    for n, g in await asyncio.gather(*(one(r[0]) for r in rows)):
-        if isinstance(g, dict):
-            save(col, n, g)
+async def watcher_loop(bot):
+    while True:
+        for (col,) in db.execute("SELECT col FROM watch").fetchall():
+            try:
+                await check_new(bot, col)
+            except Exception as e:
+                print("watch error", col, e)
+        await asyncio.sleep(MODES[kv_get("mode", "slow")])
 
 
-async def scanner_loop():
-    sem = asyncio.Semaphore(CONCURRENCY)
-    headers = {"User-Agent": "Mozilla/5.0"}
-    async with aiohttp.ClientSession(headers=headers) as session:
-        while True:
-            for (col,) in db.execute("SELECT slug FROM cols").fetchall():
-                try:
-                    await scan_forward(session, col, sem)
-                    await rescan_known(session, col, sem)
-                except Exception as e:
-                    print("scan error", col, e)
-            await asyncio.sleep(MODES[kv_get("mode", "slow")])
-
-
-# ---------- щоденний звіт ----------
-async def digest_loop(bot: Bot):
+async def digest_loop(bot):
     while True:
         now = datetime.now()
         nxt = now.replace(hour=DIGEST_HOUR, minute=0, second=0, microsecond=0)
@@ -158,38 +169,51 @@ async def digest_loop(bot: Bot):
             nxt += timedelta(days=1)
         await asyncio.sleep((nxt - now).total_seconds())
         since = float(kv_get("digest_ts", time.time() - 86400))
-        ev = db.execute("SELECT ts,col,num,old,new FROM events WHERE ts>? ORDER BY ts", (since,)).fetchall()
         kv_set("digest_ts", time.time())
+        ev = db.execute("SELECT col,num,owner FROM events WHERE ts>? ORDER BY ts", (since,)).fetchall()
         if not ev:
-            text = "За добу змін власників не було."
+            text = "За добу нових номерів не було."
         else:
-            lines = [f"Звіт за добу ({len(ev)} змін):"]
-            for ts, col, num, old, new in ev[:80]:
-                what = f"новий власник: {new}" if old is None else f"{old} → {new}"
-                lines.append(f"• {col} #{num}: {what}\n  {link(col, num)}")
+            lines = [f"Звіт за добу: нових подарунків {len(ev)}"]
+            for col, num, owner in ev[:80]:
+                lines.append(f"• {NAME.get(col, col)} #{num}: {owner}\n  {link(col, num)}")
             if len(ev) > 80:
                 lines.append(f"…і ще {len(ev) - 80}")
             text = "\n".join(lines)
-        for (cid,) in db.execute("SELECT chat_id FROM subs").fetchall():
-            for i in range(0, len(text), 4000):
-                try:
-                    await bot.send_message(cid, text[i:i + 4000], disable_web_page_preview=True)
-                except Exception as e:
-                    print("send error", e)
+        for i in range(0, len(text), 4000):
+            await notify(bot, text[i:i + 4000])
 
 
-# ---------- меню бота ----------
+# ---------- меню ----------
 dp = Dispatcher()
-waiting = {}  # user_id -> slug колекції, що чекає номер
+waiting = {}  # user_id -> slug, що чекає номер
 
 
 def main_menu():
-    kb = [[InlineKeyboardButton(text=f"🎁 {s}", callback_data=f"col:{s}")]
-          for (s,) in db.execute("SELECT slug FROM cols").fetchall()]
+    watched = {r[0] for r in db.execute("SELECT col FROM watch").fetchall()}
+    names = list(GIFTS.items())
+    kb, row = [], []
+    for name, slug in names:
+        row.append(InlineKeyboardButton(text=("👀 " if slug in watched else "🎁 ") + name,
+                                        callback_data=f"col:{slug}"))
+        if len(row) == 2:
+            kb.append(row)
+            row = []
+    if row:
+        kb.append(row)
     mode = kv_get("mode", "slow")
     kb.append([InlineKeyboardButton(
-        text=f"⏱ Режим: {'кожні 10 сек' if mode == 'fast' else 'щогодини'} (змінити)",
+        text=f"⏱ Перевірка: {'кожні 10 сек' if mode == 'fast' else 'щогодини'} (змінити)",
         callback_data="mode")])
+    return InlineKeyboardMarkup(inline_keyboard=kb)
+
+
+def col_menu(slug):
+    w = db.execute("SELECT last FROM watch WHERE col=?", (slug,)).fetchone()
+    kb = [[InlineKeyboardButton(text="⛔ Не стежити" if w else "👀 Стежити за новими",
+                                callback_data=f"watch:{slug}")],
+          [InlineKeyboardButton(text="🔗 Ввести номер", callback_data=f"num:{slug}")],
+          [InlineKeyboardButton(text="⬅️ Назад", callback_data="back")]]
     return InlineKeyboardMarkup(inline_keyboard=kb)
 
 
@@ -197,19 +221,15 @@ def main_menu():
 async def start(m: Message):
     db.execute("INSERT OR IGNORE INTO subs VALUES(?)", (m.chat.id,))
     db.commit()
-    await m.answer("Обери подарунок. Щоденний звіт про зміни власників буде приходити сюди.\n"
-                   "Додати свою колекцію: /add Назва (slug з посилання t.me/nft/Назва-1)",
+    await m.answer("Обери подарунок. 👀 означає, що я за ним стежу. "
+                   "Про нові номери напишу одразу, а щодоби надішлю звіт.",
                    reply_markup=main_menu())
 
 
-@dp.message(Command("add"))
-async def add(m: Message):
-    parts = (m.text or "").split()
-    if len(parts) != 2 or not re.fullmatch(r"[A-Za-z0-9]+", parts[1]):
-        return await m.answer("Приклад: /add PlushPepe")
-    db.execute("INSERT OR IGNORE INTO cols VALUES(?)", (parts[1],))
-    db.commit()
-    await m.answer(f"Додано {parts[1]}", reply_markup=main_menu())
+@dp.callback_query(F.data == "back")
+async def back(c: CallbackQuery):
+    await c.message.answer("Обери подарунок:", reply_markup=main_menu())
+    await c.answer()
 
 
 @dp.callback_query(F.data == "mode")
@@ -221,35 +241,63 @@ async def toggle_mode(c: CallbackQuery):
 
 @dp.callback_query(F.data.startswith("col:"))
 async def pick(c: CallbackQuery):
-    col = c.data[4:]
-    waiting[c.from_user.id] = col
-    n = db.execute("SELECT COUNT(*) FROM gifts WHERE col=?", (col,)).fetchone()[0]
-    last = kv_get(f"last:{col}", 0)
+    slug = c.data[4:]
+    w = db.execute("SELECT last FROM watch WHERE col=?", (slug,)).fetchone()
+    status = f"Стежу. Останній відомий номер: {w[0]}" if w else "Поки не стежу"
+    await c.message.answer(f"{NAME.get(slug, slug)}\nПосилання: {link(slug, 1)}\n{status}",
+                           reply_markup=col_menu(slug), disable_web_page_preview=True)
+    await c.answer()
+
+
+@dp.callback_query(F.data.startswith("watch:"))
+async def toggle_watch(c: CallbackQuery):
+    slug = c.data[6:]
+    if db.execute("SELECT 1 FROM watch WHERE col=?", (slug,)).fetchone():
+        db.execute("DELETE FROM watch WHERE col=?", (slug,))
+        db.commit()
+        await c.message.answer(f"Більше не стежу за {NAME.get(slug, slug)}.")
+        return await c.answer()
+    await c.answer("Шукаю поточний останній номер…")
+    last = await find_frontier(slug)
+    if last == 0:
+        return await c.message.answer(
+            f"Не знайшов сторінку {link(slug, 1)}. Можливо, у цього подарунка інша назва в посиланні. "
+            "Відкрий будь-який такий подарунок у Telegram і скинь мені його посилання.")
+    db.execute("INSERT OR REPLACE INTO watch VALUES(?,?)", (slug, last))
+    db.commit()
     await c.message.answer(
-        f"{col}\nПосилання: {link(col, 1)}\nВідскановано: {n}, останній номер: {last}\n"
-        f"Напиши номер подарунка (наприклад 69), і я дам посилання та власника.")
+        f"👀 Стежу за {NAME.get(slug, slug)}. Зараз останній номер {last}: {link(slug, last)}\n"
+        f"Нові номери ({last + 1} і далі) надішлю одразу, як з'являться.")
+
+
+@dp.callback_query(F.data.startswith("num:"))
+async def ask_num(c: CallbackQuery):
+    slug = c.data[4:]
+    waiting[c.from_user.id] = slug
+    await c.message.answer(f"Напиши номер для {NAME.get(slug, slug)}, наприклад 69.")
     await c.answer()
 
 
 @dp.message(F.text.regexp(r"^\d+$"))
 async def by_number(m: Message):
-    col = waiting.get(m.from_user.id)
-    if not col:
+    slug = waiting.get(m.from_user.id)
+    if not slug:
         return await m.answer("Спочатку обери подарунок:", reply_markup=main_menu())
     num = int(m.text)
-    r = db.execute("SELECT owner,model,backdrop,symbol FROM gifts WHERE col=? AND num=?",
-                   (col, num)).fetchone()
-    text = link(col, num)
-    if r:
-        text += f"\nВласник: {r[0]}\nМодель: {r[1]}\nФон: {r[2]}\nСимвол: {r[3]}"
+    g = await fetch_gift(slug, num)
+    text = link(slug, num)
+    if isinstance(g, dict):
+        text += f"\nВласник: {g['owner']}\nМодель: {g['model']}\nФон: {g['backdrop']}\nСимвол: {g['symbol']}"
+    elif g is None:
+        text += "\n(такого номера ще немає)"
     else:
-        text += "\n(ще не в базі — бот ще не дійшов до цього номера)"
-    await m.answer(text)
+        text += "\n(не вдалося перевірити, спробуй пізніше)"
+    await m.answer(text, disable_web_page_preview=True)
 
 
 async def main():
     bot = Bot(TOKEN)
-    asyncio.create_task(scanner_loop())
+    asyncio.create_task(watcher_loop(bot))
     asyncio.create_task(digest_loop(bot))
     await dp.start_polling(bot)
 
