@@ -85,6 +85,16 @@ def owner_html(o):
     return esc(o)
 
 
+def owner_tag(o):
+    m = re.search(r"\(https?://t\.me/([A-Za-z0-9_]{3,})\)\s*$", o or "")
+    return f"@{m.group(1)}" if m else None
+
+
+def tag_line(o):
+    t = owner_tag(o)
+    return f" (<code>{esc(t)}</code>)" if t else ""
+
+
 def local_now():
     return datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(hours=UTC_OFFSET)
 
@@ -205,7 +215,8 @@ def home_view():
             f"🆕 Нових за добу: <b>{day}</b>\n\nОбери подарунок:")
     on = {r[0] for r in db.execute("SELECT col FROM watch")}
     rows = [[B(text="📡 Моніторинг", callback_data="mon:0"), B(text="📊 Статистика", callback_data="stat")],
-            [B(text="👀 Стежити за всіма подарунками", callback_data="watchall")]]
+            [B(text="👀 Стежити за всіма подарунками", callback_data="watchall")],
+            [B(text="🔍 Власник за посиланням", callback_data="find")]]
     row = []
     for name, slug in GIFTS.items():
         row.append(B(text=("👀 " if slug in on else "🎁 ") + name, callback_data=f"col:{slug}"))
@@ -384,7 +395,7 @@ def stats_view():
 # ---------- сповіщення ----------
 def nft_card(col, num, g):
     text = (f"🆕 <b>{esc(NAME.get(col, col))} #{num}</b>\n\n"
-            f"👤 Власник: {owner_html(g['owner'])}\n"
+            f"👤 Власник: {owner_html(g['owner'])}{tag_line(g['owner'])}\n"
             f"🎨 Модель: {esc(g['model'])}\n"
             f"🖼 Фон: {esc(g['backdrop'])}\n"
             f"✨ Символ: {esc(g['symbol'])}")
@@ -660,6 +671,11 @@ async def router(c: CallbackQuery):
         if bad:
             text += f"\nНе знайшов сторінки для: {esc(', '.join(bad))} (інша назва в посиланні)."
         await show((text, KB(inline_keyboard=[[B(text="⬅️ Меню", callback_data="home")]])))
+    elif d == "find":
+        waiting[c.from_user.id] = {"kind": "link", "chat": chat, "msg": mid}
+        await show(("🔍 <b>Власник за посиланням</b>\nНадішли посилання на NFT, наприклад\n"
+                    "<code>https://t.me/nft/PlushPepe-123</code>",
+                    KB(inline_keyboard=[[B(text="⬅️ Меню", callback_data="home")]])))
     elif d == "stat":
         await show(stats_view())
     await ack()
@@ -683,7 +699,7 @@ async def on_text(m: Message):
         g = await fetch_gift(slug, num)
         name = esc(NAME.get(slug, slug))
         if isinstance(g, dict):
-            text = (f"🎁 <b>{name} #{num}</b>\n\n👤 Власник: {owner_html(g['owner'])}\n🎨 Модель: {esc(g['model'])}\n"
+            text = (f"🎁 <b>{name} #{num}</b>\n\n👤 Власник: {owner_html(g['owner'])}{tag_line(g['owner'])}\n🎨 Модель: {esc(g['model'])}\n"
                     f"🖼 Фон: {esc(g['backdrop'])}\n✨ Символ: {esc(g['symbol'])}")
         elif g is None:
             text = f"🎁 <b>{name} #{num}</b>\n\nТакого номера ще немає."
@@ -691,6 +707,31 @@ async def on_text(m: Message):
             text = f"🎁 <b>{name} #{num}</b>\n\nНе вдалося перевірити, спробуй пізніше."
         rows = [[B(text="🔗 Відкрити NFT", url=link(slug, num))],
                 [B(text="🔢 Інший номер", callback_data=f"num:{slug}"), B(text="⬅️ Назад", callback_data=f"col:{slug}")]]
+        await edit(bot, w["chat"], w["msg"], text, KB(inline_keyboard=rows))
+    elif w["kind"] == "link":
+        back = KB(inline_keyboard=[[B(text="⬅️ Меню", callback_data="home")]])
+        mm = re.search(r"t\.me/nft/([A-Za-z0-9_]+)-(\d+)", txt)
+        if not mm:
+            waiting[m.from_user.id] = w
+            return await edit(bot, w["chat"], w["msg"],
+                              "Не схоже на посилання NFT. Надішли у вигляді\n<code>https://t.me/nft/PlushPepe-123</code>", back)
+        slug, num = mm.group(1), int(mm.group(2))
+        g = await fetch_gift(slug, num)
+        name = esc(NAME.get(slug, slug))
+        rows = [[B(text="🔍 Ще одне посилання", callback_data="find"), B(text="⬅️ Меню", callback_data="home")]]
+        if isinstance(g, dict):
+            tag = owner_tag(g["owner"])
+            text = (f"🔍 <b>{name} #{num}</b>\n\n👤 Власник: {owner_html(g['owner'])}\n"
+                    + (f"🏷 Тег: <code>{esc(tag)}</code>\n" if tag else "🏷 Тег: приховано або немає\n")
+                    + f"🎨 Модель: {esc(g['model'])}\n🖼 Фон: {esc(g['backdrop'])}\n✨ Символ: {esc(g['symbol'])}")
+            top = [B(text="🔗 Відкрити NFT", url=link(slug, num))]
+            if tag:
+                top.append(B(text="👤 Профіль власника", url=f"https://t.me/{tag[1:]}"))
+            rows.insert(0, top)
+        elif g is None:
+            text = f"🔍 <b>{name} #{num}</b>\n\nТакої NFT не знайшов."
+        else:
+            text = f"🔍 <b>{name} #{num}</b>\n\nНе вдалося перевірити, спробуй пізніше."
         await edit(bot, w["chat"], w["msg"], text, KB(inline_keyboard=rows))
     elif w["kind"] == "owner":
         flt.setdefault(w["chat"], {})["owner"] = txt.lstrip("@")
