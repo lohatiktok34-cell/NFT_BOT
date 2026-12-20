@@ -212,7 +212,11 @@ waiting = {}  # user_id -> що чекаємо від користувача
 def home_view():
     watched = db.execute("SELECT COUNT(*) FROM watch").fetchone()[0]
     day = db.execute("SELECT COUNT(*) FROM events WHERE ts>?", (time.time() - 86400,)).fetchone()[0]
-    text = (f"🎁 <b>NFT-монітор</b>\n👀 Стежу за подарунками: <b>{watched}</b>\n"
+    snaps = [r[0] for r in db.execute("SELECT col FROM snap WHERE done=1")]
+    ready = sum(1 for c in snaps if kv_get(f"verified:{c}"))
+    total_snaps = db.execute("SELECT COUNT(*) FROM snap").fetchone()[0]
+    load = f"⏳ Завантажено подарунків: <b>{ready}</b> із <b>{total_snaps}</b>\n" if ready < total_snaps else ""
+    text = (f"🎁 <b>NFT-монітор</b>\n👀 Стежу за подарунками: <b>{watched}</b>\n{load}"
             f"🆕 Нових за добу: <b>{day}</b>\n\nОбери подарунок:")
     on = {r[0] for r in db.execute("SELECT col FROM watch")}
     rows = [[B(text="📡 Моніторинг", callback_data="mon:0"), B(text="📊 Статистика", callback_data="stat")],
@@ -231,6 +235,21 @@ def home_view():
     return text, KB(inline_keyboard=rows)
 
 
+def progress_text(slug, sn):
+    """sn = (frontier, pos, found, done). Етап 1: сканування, етап 2: перевірка порожніх клітинок."""
+    if kv_get(f"phase:{slug}") == "verify" or (sn[3] and not kv_get(f"verified:{slug}")):
+        vp = kv_get(f"vprog:{slug}")
+        if vp:
+            d, t = map(int, vp.split("/"))
+            return f"🔧 Етап 2/2: перевіряю порожні клітинки: <b>{d * 100 // max(t, 1)}%</b> ({d} із {t})"
+        return "🔧 Етап 2/2: готуюсь перевіряти порожні клітинки…"
+    frontier, pos, found = min(sn[0], SCAN_LIMIT), sn[1], sn[2]
+    mx = db.execute("SELECT MAX(num) FROM known WHERE col=?", (slug,)).fetchone()[0] or 0
+    target = max(pos, min(frontier, mx + STOP_AFTER_EMPTY)) if STOP_AFTER_EMPTY else frontier
+    return (f"⏳ Етап 1/2: сканую номери: <b>{pos * 100 // max(target, 1)}%</b> "
+            f"(перевірено {pos} із ~{target}, знайдено {found})")
+
+
 def gift_view(slug):
     name = NAME.get(slug, slug)
     w = db.execute("SELECT last FROM watch WHERE col=?", (slug,)).fetchone()
@@ -238,11 +257,11 @@ def gift_view(slug):
     new = db.execute("SELECT COUNT(*) FROM events WHERE col=? AND ts>?", (slug, time.time() - NEW_HOURS * 3600)).fetchone()[0]
     if not w:
         status = "⚪️ Не стежу"
-    elif sn and sn[3]:
+    elif sn and sn[3] and kv_get(f"verified:{slug}"):
         status = (f"👀 Стежу\n💾 Запам'ятав: <b>{sn[2]}</b> NFT (перевірено 1–{sn[0]})\n"
                   f"🔢 Останній номер: <b>{w[0]}</b>")
     elif sn:
-        status = f"⏳ Сканую номери: <b>{sn[1] * 100 // max(sn[0], 1)}%</b> (знайдено {sn[2]})"
+        status = progress_text(slug, sn)
     else:
         status = f"👀 Стежу, останній №{w[0]}"
     text = f"🎁 <b>{esc(name)}</b>\n{status}\n🆕 Нових за {NEW_HOURS} год: <b>{new}</b>"
@@ -458,6 +477,8 @@ async def verify_holes(col):
     have = {r[0] for r in db.execute("SELECT num FROM known WHERE col=?", (col,))}
     mx = max(have) if have else 0
     holes = [n for n in range(1, mx + 1) if n not in have]
+    kv_set(f"phase:{col}", "verify")
+    kv_set(f"vprog:{col}", f"0/{len(holes)}")
 
     async def one(n):
         async with VSEM:
@@ -475,6 +496,8 @@ async def verify_holes(col):
             db.executemany("INSERT OR IGNORE INTO known VALUES(?,?)", hit)
             db.commit()
             added += len(hit)
+        kv_set(f"vprog:{col}", f"{min(i + CHUNK, len(holes))}/{len(holes)}")
+    kv_set(f"phase:{col}", "")
     return added
 
 
@@ -509,7 +532,8 @@ async def snapshot_loop(bot):
         col, frontier, pos, found = row
         frontier = min(frontier, SCAN_LIMIT)
         cancelled = False
-        empty_run = 0
+        mx0 = db.execute("SELECT MAX(num) FROM known WHERE col=?", (col,)).fetchone()[0] or 0
+        empty_run = max(0, pos - mx0)
         while pos < frontier:
             if not db.execute("SELECT 1 FROM snap WHERE col=? AND done=0", (col,)).fetchone():
                 cancelled = True
