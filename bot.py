@@ -10,7 +10,7 @@ from datetime import datetime, timedelta, timezone
 import aiohttp
 from aiogram import BaseMiddleware, Bot, Dispatcher, F
 from aiogram.exceptions import TelegramBadRequest
-from aiogram.filters import Command
+from aiogram.filters import Command, CommandObject
 from aiogram.types import CallbackQuery
 from aiogram.types import InlineKeyboardButton as B
 from aiogram.types import InlineKeyboardMarkup as KB
@@ -24,7 +24,8 @@ DIGEST_HOUR = int(os.getenv("DIGEST_HOUR", "9"))      # година щоден�
 CONC = int(os.getenv("CONC", "12"))                   # одночасних запитів (менше = стабільніше)
 CHUNK = 200
 SCAN_LIMIT = int(os.getenv("SCAN_LIMIT", "600000"))
-STOP_AFTER_EMPTY = int(os.getenv("STOP_AFTER_EMPTY", "20000"))
+STOP_AFTER_EMPTY = int(os.getenv("STOP_AFTER_EMPTY", "20000"))   # запасний варіант, якщо не вдалось визначити останній номер
+MARGIN = int(os.getenv("MARGIN", "3000"))             # запас понад знайдений останній номер
 WINDOW = int(os.getenv("WINDOW", "30"))               # скільки номерів за останнім перевіряти вперед
 MAX_RECHECK = int(os.getenv("MAX_RECHECK", "2000"))
 MAX_PUSH = 10
@@ -120,7 +121,7 @@ def reset_col(slug, unwatch=False):
     """Повністю стирає запам'ятане для подарунка (і всі службові позначки)."""
     for t in ("known", "snap"):
         db.execute(f"DELETE FROM {t} WHERE col=?", (slug,))
-    for k in ("verified", "phase", "vprog", "empty", "holes_ts", "off"):
+    for k in ("verified", "phase", "vprog", "empty", "est", "holes_ts", "off"):
         db.execute("DELETE FROM kv WHERE k=?", (f"{k}:{slug}",))
     if unwatch:
         db.execute("DELETE FROM watch WHERE col=?", (slug,))
@@ -167,13 +168,16 @@ def throttled():
     return _cool_until > time.monotonic()
 
 
-def parse_gift(text):
+def parse_gift(text, num=None):
     rows = {}
     for k, v in ROW.findall(text):
         key = TAG.sub("", k).strip().lower()
         href = re.search(r'href="([^"]+)"', v)
         rows[key] = (html.unescape(TAG.sub("", v)).strip(), href.group(1) if href else None)
     if "model" not in rows:
+        m = re.search(r'<meta property="og:title" content="([^"]*)"', text)
+        if num is not None and m and re.search(rf"#\s*{num}\b", html.unescape(m.group(1))):
+            return {"owner": "невідомо", "model": "", "backdrop": "", "symbol": ""}
         return None
     owner = rows.get("owner")
     owner_s = "невідомо"
@@ -187,6 +191,7 @@ async def fetch_gift(col, num):
     """dict — існує; None — немає; 'error' — збій мережі/ліміт (треба повторити)."""
     global _strikes
     s = await session()
+    confirmed = False
     for attempt in range(6):
         await gate()
         try:
@@ -203,8 +208,40 @@ async def fetch_gift(col, num):
             await asyncio.sleep(1 + attempt)
             continue
         _strikes = 0
-        return parse_gift(text)
+        g = parse_gift(text, num)
+        if g is None and not confirmed:       # «порожньо» підтверджуємо другим запитом (захист від хибних «немає»)
+            confirmed = True
+            await asyncio.sleep(0.7)
+            continue
+        return g
     return "error"
+
+
+async def find_max(col):
+    """Швидко шукає останній існуючий номер: стрибки ×2, потім двійковий пошук (десятки запитів замість сотень тисяч).
+    Кожну точку перевіряє вікном із 30 номерів, щоб поодинокі прогалини не збивали пошук. 0 = не вдалось."""
+    async def alive(n):
+        res = await probe_all(col, range(n, n + 30), SEM, rounds=4)
+        return any(isinstance(g, dict) for g in res.values())
+
+    if not await alive(1):
+        return 0
+    lo, hi, n = 1, None, 1000
+    while n <= SCAN_LIMIT:
+        if await alive(n):
+            lo, n = n, n * 2
+        else:
+            hi = n
+            break
+    if hi is None:
+        return SCAN_LIMIT
+    while hi - lo > 30:
+        mid = (lo + hi) // 2
+        if await alive(mid):
+            lo = mid
+        else:
+            hi = mid
+    return lo + 30
 
 
 async def exists(col, num):
@@ -327,6 +364,12 @@ def progress_text(slug, sn):
             d, t = map(int, vp.split("/"))
             return f"🔧 Етап 2/2: перевіряю порожні клітинки: <b>{d * 100 // max(t, 1)}%</b> ({d} із {t}){wait}"
         return "🔧 Етап 2/2: готуюсь перевіряти порожні клітинки…"
+    est = int(kv_get(f"est:{slug}", 0) or 0)
+    if est:
+        return (f"⏳ Етап 1/2: сканую номери: <b>{sn[1] * 100 // max(sn[0], 1)}%</b>\n"
+                f"🔢 №{sn[1]} із {sn[0]} (останній номер приблизно {est})\n💾 Знайдено: <b>{sn[2]}</b> NFT{wait}")
+    if kv_get(f"est:{slug}") is None:
+        return "🔎 Шукаю останній номер колекції…" + wait
     er = int(kv_get(f"empty:{slug}", 0))
     return (f"⏳ Етап 1/2: сканую номери\n🔢 Дійшов до №<b>{sn[1]}</b>, знайдено <b>{sn[2]}</b> NFT\n"
             f"🔚 Порожніх підряд: {er} із {STOP_AFTER_EMPTY} (стоп, коли набереться){wait}")
@@ -370,7 +413,8 @@ def nums_view(slug):
                 f"🔢 Від №{nums[0]} до №{mx}\n⚪️ Порожніх клітинок: <b>{len(holes)}</b>")
         if holes:
             text += "\n" + ", ".join(map(str, holes[:30])) + (" …" if len(holes) > 30 else "")
-    return text, KB(inline_keyboard=[[B(text="⬅️ Назад", callback_data=f"col:{slug}")]])
+    return text, KB(inline_keyboard=[[B(text="🔧 Перевірити порожні заново", callback_data=f"fix:{slug}")],
+                                     [B(text="⬅️ Назад", callback_data=f"col:{slug}")]])
 
 
 def ev_where(f, skip=None):
@@ -555,17 +599,49 @@ async def verify_holes(col):
     holes = [n for n in range(1, mx + 1) if n not in have]
     kv_set(f"phase:{col}", "verify")
     kv_set(f"vprog:{col}", f"0/{len(holes)}")
-    added = 0
-    for i in range(0, len(holes), CHUNK):
-        res = await probe_all(col, holes[i:i + CHUNK], VSEM, rounds=5)
-        hit = [(col, n) for n, g in res.items() if isinstance(g, dict)]
-        if hit:
-            db.executemany("INSERT OR IGNORE INTO known VALUES(?,?)", hit)
-            db.commit()
-            added += len(hit)
-        kv_set(f"vprog:{col}", f"{min(i + CHUNK, len(holes))}/{len(holes)}")
+    added, todo = 0, holes
+    for rnd in range(3):                       # до 3 проходів з паузою
+        still = []
+        for i in range(0, len(todo), CHUNK):
+            part = todo[i:i + CHUNK]
+            res = await probe_all(col, part, VSEM, rounds=5)
+            hit = [(col, n) for n, g in res.items() if isinstance(g, dict)]
+            if hit:
+                db.executemany("INSERT OR IGNORE INTO known VALUES(?,?)", hit)
+                db.commit()
+                added += len(hit)
+            still += [n for n in part if not isinstance(res.get(n), dict)]
+            if rnd == 0:
+                kv_set(f"vprog:{col}", f"{min(i + CHUNK, len(holes))}/{len(holes)}")
+        todo = still
+        if not todo:
+            break
+        await asyncio.sleep(5)
     kv_set(f"phase:{col}", "")
     return added
+
+
+_fixing = set()
+
+
+async def recheck(bot, col):
+    """Ручна повторна перевірка порожніх клітинок."""
+    if col in _fixing:
+        return
+    _fixing.add(col)
+    try:
+        added = await verify_holes(col)
+        total, mx = count_known(col), max_known(col)
+        db.execute("UPDATE snap SET found=? WHERE col=?", (total, col))
+        db.execute("UPDATE watch SET last=? WHERE col=?", (mx, col))
+        db.commit()
+        if added:
+            await push(bot, f"🔧 <b>{esc(NAME.get(col, col))}</b>: знайшов ще {added} NFT, тепер запам'ятано <b>{total}</b>.")
+            await bump_menu(bot)
+    except Exception as e:
+        print("recheck error", col, repr(e))
+    finally:
+        _fixing.discard(col)
 
 
 def still_scanning(col):
@@ -574,6 +650,14 @@ def still_scanning(col):
 
 async def scan_one(bot, col, frontier, pos):
     """Сканує номери pos+1..frontier. Помилки мережі НЕ зупиняють сканування: збійні номери перепитуються."""
+    if kv_get(f"est:{col}") is None and pos == 0:
+        mx_est = await find_max(col)
+        kv_set(f"est:{col}", mx_est)
+        if mx_est:
+            frontier = min(SCAN_LIMIT, mx_est + MARGIN)
+            db.execute("UPDATE snap SET frontier=? WHERE col=?", (frontier, col))
+            db.commit()
+    est = int(kv_get(f"est:{col}", 0) or 0)
     frontier = min(frontier, SCAN_LIMIT)
     empty_run = max(0, pos - max_known(col))
     while pos < frontier:
@@ -588,7 +672,7 @@ async def scan_one(bot, col, frontier, pos):
             db.executemany("INSERT OR IGNORE INTO known VALUES(?,?)", hit)
         pos = nums[-1]
         kv_set(f"empty:{col}", empty_run)
-        if STOP_AFTER_EMPTY and empty_run >= STOP_AFTER_EMPTY:
+        if STOP_AFTER_EMPTY and not est and empty_run >= STOP_AFTER_EMPTY:
             frontier = pos
             db.execute("UPDATE snap SET frontier=? WHERE col=?", (frontier, col))
         db.execute("UPDATE snap SET pos=?, found=? WHERE col=?", (pos, count_known(col), col))
@@ -718,6 +802,32 @@ async def start(m: Message):
     await open_home(m.bot, m.chat.id)
 
 
+@dp.message(Command("diag"))
+async def diag(m: Message, command: CommandObject):
+    """/diag MythMask 5 — показує, що саме віддає t.me для цього номера."""
+    parts = (command.args or "").split()
+    if len(parts) != 2 or not parts[1].isdigit():
+        return await send(m.bot, m.chat.id, "Формат: <code>/diag MythMask 5</code>")
+    col, num = parts[0], int(parts[1])
+    try:
+        s = await session()
+        async with s.get(link(col, num), timeout=aiohttp.ClientTimeout(total=20)) as r:
+            status, url, text = r.status, str(r.url), await r.text()
+        keys = [TAG.sub("", k).strip() for k, _ in ROW.findall(text)]
+        title = re.search(r"<title>(.*?)</title>", text, re.S)
+        ogt = re.search(r'<meta property="og:title" content="([^"]*)"', text)
+        body = re.sub(r"\s+", " ", html.unescape(TAG.sub(" ", text))).strip()[:400]
+        res = parse_gift(text, num)
+        out = (f"🛠 <b>{esc(col)}-{num}</b>\nHTTP: {status}\nURL: {esc(url)}\nДовжина: {len(text)}\n"
+               f"Рядки таблиці: {esc(', '.join(keys) or 'немає')}\n"
+               f"title: {esc(title.group(1).strip() if title else '-')}\n"
+               f"og:title: {esc(ogt.group(1) if ogt else '-')}\n"
+               f"Розпізнано як: {'існує' if res else 'НЕ існує'}\n\n{esc(body)}")
+    except Exception as e:
+        out = f"🛠 Помилка запиту: {esc(repr(e))}"
+    await send(m.bot, m.chat.id, out[:3900])
+
+
 @dp.callback_query()
 async def router(c: CallbackQuery):
     bot, chat, mid, d = c.bot, c.message.chat.id, c.message.message_id, c.data
@@ -798,6 +908,11 @@ async def router(c: CallbackQuery):
         reset_col(slug)
         await ack("Пересканую з нуля…")
         await show(gift_view(slug))
+    elif d.startswith("fix:"):
+        slug = d[4:]
+        asyncio.create_task(recheck(bot, slug))
+        await ack("Перевіряю порожні, це може зайняти хвилину")
+        await show(nums_view(slug))
     elif d.startswith("nums:"):
         await show(nums_view(d[5:]))
     elif d == "watchall":
