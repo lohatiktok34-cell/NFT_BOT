@@ -21,10 +21,12 @@ DB_PATH = os.getenv("DB_PATH") or ("/data/gifts.db" if os.path.isdir("/data") el
 OWNER_ID = int(os.getenv("OWNER_ID", "0"))            # 0 = доступний усім; інакше лише цей Telegram ID
 UTC_OFFSET = int(os.getenv("UTC_OFFSET", "2"))        # твій часовий пояс відносно UTC
 DIGEST_HOUR = int(os.getenv("DIGEST_HOUR", "9"))      # година щоденного підсумку (за твоїм часом)
-CONC = int(os.getenv("CONC", "12"))                   # одночасних запитів (менше = стабільніше)
+CONC = int(os.getenv("CONC", "8"))                   # одночасних запитів (менше = стабільніше)
 CHUNK = 200
+RPS = float(os.getenv("RPS", "15"))                   # максимум запитів на секунду до t.me (менше = менше шансів на блок)
 SCAN_LIMIT = int(os.getenv("SCAN_LIMIT", "600000"))
 STOP_AFTER_EMPTY = int(os.getenv("STOP_AFTER_EMPTY", "20000"))   # запасний варіант, якщо не вдалось визначити останній номер
+FULL_SCAN = os.getenv("FULL_SCAN", "1") == "1"          # 1 = завжди сканувати всі номери до SCAN_LIMIT (600000); 0 = зупинятись біля останнього номера
 MARGIN = int(os.getenv("MARGIN", "3000"))             # запас понад знайдений останній номер
 WINDOW = int(os.getenv("WINDOW", "30"))               # скільки номерів за останнім перевіряти вперед
 MAX_RECHECK = int(os.getenv("MAX_RECHECK", "2000"))
@@ -168,6 +170,39 @@ def throttled():
     return _cool_until > time.monotonic()
 
 
+_next_slot = 0.0
+_canary_ok = 0.0
+_canary_lock = asyncio.Lock()
+
+
+async def pace():
+    """Рівномірно розподіляє запити в часі (не більше RPS на секунду)."""
+    global _next_slot
+    now = time.monotonic()
+    t = max(now, _next_slot)
+    _next_slot = t + 1 / RPS
+    if t > now:
+        await asyncio.sleep(t - now)
+
+
+async def blocked(col):
+    """t.me під навантаженням може віддавати «порожню» сторінку навіть для існуючих NFT.
+    Перевіряємо контрольний номер №1: якщо і він без даних — нас тимчасово обмежили, а не «немає»."""
+    global _canary_ok
+    async with _canary_lock:
+        if time.monotonic() < _canary_ok:
+            return False
+        s = await session()
+        try:
+            async with s.get(link(col, 1), timeout=aiohttp.ClientTimeout(total=20)) as r:
+                if r.status == 200 and parse_gift(await r.text(), 1) is not None:
+                    _canary_ok = time.monotonic() + 5
+                    return False
+        except Exception:
+            pass
+        return True
+
+
 def parse_gift(text, num=None):
     rows = {}
     for k, v in ROW.findall(text):
@@ -184,16 +219,24 @@ def parse_gift(text, num=None):
     if owner:
         owner_s = f"{owner[0]} ({owner[1]})" if owner[1] else owner[0]
     g = lambda k: rows.get(k, ("", None))[0]
-    return {"owner": owner_s, "model": g("model"), "backdrop": g("backdrop"), "symbol": g("symbol")}
+    issued = None
+    for k, (v, _) in rows.items():
+        if k in ("owner", "model", "backdrop", "symbol"):
+            continue
+        mm = re.search(r"(\d[\d\s\u00a0,.]*)/\s*(\d[\d\s\u00a0,.]*)", v)
+        if mm:
+            issued = int(re.sub(r"\D", "", mm.group(1)) or 0) or None
+            break
+    return {"owner": owner_s, "model": g("model"), "backdrop": g("backdrop"), "symbol": g("symbol"), "issued": issued}
 
 
 async def fetch_gift(col, num):
     """dict — існує; None — немає; 'error' — збій мережі/ліміт (треба повторити)."""
     global _strikes
     s = await session()
-    confirmed = False
     for attempt in range(6):
         await gate()
+        await pace()
         try:
             async with s.get(link(col, num), timeout=aiohttp.ClientTimeout(total=20)) as r:
                 st = r.status
@@ -209,9 +252,8 @@ async def fetch_gift(col, num):
             continue
         _strikes = 0
         g = parse_gift(text, num)
-        if g is None and not confirmed:       # «порожньо» підтверджуємо другим запитом (захист від хибних «немає»)
-            confirmed = True
-            await asyncio.sleep(0.7)
+        if g is None and num != 1 and await blocked(col):
+            penalize()                         # сторінка без даних, але й №1 без даних — це ліміт t.me, а не «немає»
             continue
         return g
     return "error"
@@ -224,6 +266,9 @@ async def find_max(col):
         res = await probe_all(col, range(n, n + 30), SEM, rounds=4)
         return any(isinstance(g, dict) for g in res.values())
 
+    g1 = await fetch_gift(col, 1)
+    if isinstance(g1, dict) and g1.get("issued"):
+        return min(g1["issued"], SCAN_LIMIT)          # на сторінці є «Випущено X/Y» — точна кількість
     if not await alive(1):
         return 0
     lo, hi, n = 1, None, 1000
@@ -653,7 +698,7 @@ async def scan_one(bot, col, frontier, pos):
     if kv_get(f"est:{col}") is None and pos == 0:
         mx_est = await find_max(col)
         kv_set(f"est:{col}", mx_est)
-        if mx_est:
+        if mx_est and not FULL_SCAN:
             frontier = min(SCAN_LIMIT, mx_est + MARGIN)
             db.execute("UPDATE snap SET frontier=? WHERE col=?", (frontier, col))
             db.commit()
@@ -672,7 +717,7 @@ async def scan_one(bot, col, frontier, pos):
             db.executemany("INSERT OR IGNORE INTO known VALUES(?,?)", hit)
         pos = nums[-1]
         kv_set(f"empty:{col}", empty_run)
-        if STOP_AFTER_EMPTY and not est and empty_run >= STOP_AFTER_EMPTY:
+        if STOP_AFTER_EMPTY and not est and not FULL_SCAN and empty_run >= STOP_AFTER_EMPTY:
             frontier = pos
             db.execute("UPDATE snap SET frontier=? WHERE col=?", (frontier, col))
         db.execute("UPDATE snap SET pos=?, found=? WHERE col=?", (pos, count_known(col), col))
@@ -818,11 +863,14 @@ async def diag(m: Message, command: CommandObject):
         ogt = re.search(r'<meta property="og:title" content="([^"]*)"', text)
         body = re.sub(r"\s+", " ", html.unescape(TAG.sub(" ", text))).strip()[:400]
         res = parse_gift(text, num)
+        blk = await blocked(col)
         out = (f"🛠 <b>{esc(col)}-{num}</b>\nHTTP: {status}\nURL: {esc(url)}\nДовжина: {len(text)}\n"
                f"Рядки таблиці: {esc(', '.join(keys) or 'немає')}\n"
                f"title: {esc(title.group(1).strip() if title else '-')}\n"
                f"og:title: {esc(ogt.group(1) if ogt else '-')}\n"
-               f"Розпізнано як: {'існує' if res else 'НЕ існує'}\n\n{esc(body)}")
+               f"Розпізнано як: {'існує' if res else 'НЕ існує'}\n"
+               f"Випущено (зі сторінки): {res.get('issued') if res else '-'}\n"
+               f"t.me обмежує запити зараз: {'ТАК' if blk else 'ні'}\n\n{esc(body)}")
     except Exception as e:
         out = f"🛠 Помилка запиту: {esc(repr(e))}"
     await send(m.bot, m.chat.id, out[:3900])
