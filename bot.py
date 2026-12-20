@@ -1,5 +1,6 @@
 """
-Telegram-бот: стежить за НОВИМИ номерами обраних NFT-подарунків.
+Telegram-бот: запам'ятовує всі ПОТОЧНІ номери обраного NFT-подарунка
+і повідомляє, коли з'являються нові. Є вкладка «Моніторинг».
 Запуск: BOT_TOKEN=xxx python bot.py
 """
 import asyncio, html, os, re, sqlite3, time
@@ -15,9 +16,10 @@ TOKEN = os.environ["BOT_TOKEN"]
 DB_PATH = os.getenv("DB_PATH", "gifts.db")
 DIGEST_HOUR = int(os.getenv("DIGEST_HOUR", "9"))
 LOOKAHEAD = int(os.getenv("LOOKAHEAD", "10"))   # скільки номерів вперед перевіряти за раз
+MAX_PUSH = 10                                   # макс. окремих сповіщень за одну перевірку
+PAGE = 8                                        # записів на сторінці моніторингу
 MODES = {"fast": 10, "slow": 3600}              # пауза між перевірками, сек
 
-# назва в меню -> slug у посиланні t.me/nft/<slug>-<номер>
 GIFTS = {
     "Ice Cream": "IceCream", "Plush Pepe": "PlushPepe", "Durov's Cap": "DurovsCap",
     "Precious Peach": "PreciousPeach", "Signet Ring": "SignetRing", "Santa Hat": "SantaHat",
@@ -30,11 +32,17 @@ NAME = {v: k for k, v in GIFTS.items()}
 
 db = sqlite3.connect(DB_PATH)
 db.executescript("""
-CREATE TABLE IF NOT EXISTS watch(col TEXT PRIMARY KEY, last INTEGER);
+CREATE TABLE IF NOT EXISTS watch(col TEXT PRIMARY KEY, last INTEGER, baseline INTEGER, since REAL);
 CREATE TABLE IF NOT EXISTS events(ts REAL, col TEXT, num INTEGER, owner TEXT, model TEXT, backdrop TEXT, symbol TEXT);
+CREATE TABLE IF NOT EXISTS gaps(col TEXT, num INTEGER, ts REAL, PRIMARY KEY(col, num));
 CREATE TABLE IF NOT EXISTS kv(k TEXT PRIMARY KEY, v TEXT);
 CREATE TABLE IF NOT EXISTS subs(chat_id INTEGER PRIMARY KEY);
 """)
+for stmt in ("ALTER TABLE watch ADD COLUMN baseline INTEGER", "ALTER TABLE watch ADD COLUMN since REAL"):
+    try:
+        db.execute(stmt)
+    except sqlite3.OperationalError:
+        pass
 db.commit()
 
 
@@ -102,7 +110,7 @@ async def exists(col, num):
 
 
 async def find_frontier(col):
-    """Знаходить поточний найбільший номер (подвоєння + бінарний пошук). 0 = колекції немає."""
+    """Поточний найбільший номер (подвоєння + бінарний пошук). 0 = колекції немає."""
     if not await exists(col, 1):
         return 0
     lo, hi = 1, 2
@@ -114,14 +122,13 @@ async def find_frontier(col):
             lo = mid
         else:
             hi = mid
-    # страховка: можливі пропуски біля краю
-    for n in range(lo + 1, lo + 6):
+    for n in range(lo + 1, lo + 6):  # страховка від пропусків біля краю
         if await exists(col, n):
             lo = n
     return lo
 
 
-# ---------- стеження за новими номерами ----------
+# ---------- стеження ----------
 async def notify(bot, text):
     for (cid,) in db.execute("SELECT chat_id FROM subs").fetchall():
         try:
@@ -132,23 +139,36 @@ async def notify(bot, text):
 
 async def check_new(bot, col):
     last = db.execute("SELECT last FROM watch WHERE col=?", (col,)).fetchone()[0]
+    db.execute("DELETE FROM gaps WHERE ts<?", (time.time() - 3 * 86400,))
+    pushed = 0
     while True:
-        nums = list(range(last + 1, last + 1 + LOOKAHEAD))
+        gaps = [r[0] for r in db.execute("SELECT num FROM gaps WHERE col=? ORDER BY num LIMIT 50", (col,))]
+        nums = gaps + list(range(last + 1, last + 1 + LOOKAHEAD))
         results = await asyncio.gather(*(fetch_gift(col, n) for n in nums))
-        advanced = False
-        for n, g in zip(nums, results):
-            if g == "error" or g is None:
-                break
+        found = sorted((n, g) for n, g in zip(nums, results) if isinstance(g, dict))
+        if not found:
+            return
+        new_last = max(last, max(n for n, _ in found))
+        found_nums = {n for n, _ in found}
+        for n, g in found:
             db.execute("INSERT INTO events VALUES(?,?,?,?,?,?,?)",
                        (time.time(), col, n, g["owner"], g["model"], g["backdrop"], g["symbol"]))
-            last = n
-            db.execute("UPDATE watch SET last=? WHERE col=?", (last, col))
-            db.commit()
-            advanced = True
-            await notify(bot, f"🆕 {NAME.get(col, col)} #{n}\nВласник: {g['owner']}\n"
-                              f"Модель: {g['model']}\nФон: {g['backdrop']}\nСимвол: {g['symbol']}\n{link(col, n)}")
-        if not advanced:
+            db.execute("DELETE FROM gaps WHERE col=? AND num=?", (col, n))
+            pushed += 1
+            if pushed <= MAX_PUSH:
+                await notify(bot, f"🆕 {NAME.get(col, col)} #{n}\nВласник: {g['owner']}\n"
+                                  f"Модель: {g['model']}\nФон: {g['backdrop']}\nСимвол: {g['symbol']}\n{link(col, n)}")
+            elif pushed == MAX_PUSH + 1:
+                await notify(bot, f"…і ще нові {NAME.get(col, col)}, дивись вкладку «📡 Моніторинг».")
+        res_by_num = dict(zip(nums, results))
+        for n in range(last + 1, new_last):  # пропущені номери між знайденими
+            if n not in found_nums and res_by_num.get(n) is None:
+                db.execute("INSERT OR IGNORE INTO gaps VALUES(?,?,?)", (col, n, time.time()))
+        db.execute("UPDATE watch SET last=? WHERE col=?", (new_last, col))
+        db.commit()
+        if new_last == last:
             return
+        last = new_last
 
 
 async def watcher_loop(bot):
@@ -186,14 +206,13 @@ async def digest_loop(bot):
 
 # ---------- меню ----------
 dp = Dispatcher()
-waiting = {}  # user_id -> slug, що чекає номер
+waiting = {}
 
 
 def main_menu():
     watched = {r[0] for r in db.execute("SELECT col FROM watch").fetchall()}
-    names = list(GIFTS.items())
-    kb, row = [], []
-    for name, slug in names:
+    kb, row = [[InlineKeyboardButton(text="📡 Моніторинг (всі нові NFT)", callback_data="mon:0")]], []
+    for name, slug in GIFTS.items():
         row.append(InlineKeyboardButton(text=("👀 " if slug in watched else "🎁 ") + name,
                                         callback_data=f"col:{slug}"))
         if len(row) == 2:
@@ -209,7 +228,7 @@ def main_menu():
 
 
 def col_menu(slug):
-    w = db.execute("SELECT last FROM watch WHERE col=?", (slug,)).fetchone()
+    w = db.execute("SELECT 1 FROM watch WHERE col=?", (slug,)).fetchone()
     kb = [[InlineKeyboardButton(text="⛔ Не стежити" if w else "👀 Стежити за новими",
                                 callback_data=f"watch:{slug}")],
           [InlineKeyboardButton(text="🔗 Ввести номер", callback_data=f"num:{slug}")],
@@ -217,13 +236,60 @@ def col_menu(slug):
     return InlineKeyboardMarkup(inline_keyboard=kb)
 
 
+def monitor_view(offset):
+    total = db.execute("SELECT COUNT(*) FROM events").fetchone()[0]
+    counts = dict(db.execute("SELECT col, COUNT(*) FROM events GROUP BY col").fetchall())
+    watched = db.execute("SELECT col, baseline, last FROM watch").fetchall()
+    lines = ["📡 Моніторинг"]
+    if not watched:
+        lines.append("Ще не стежу за жодним подарунком. Обери подарунок і натисни «Стежити».")
+    for col, base, last in watched:
+        lines.append(f"• {NAME.get(col, col)}: запам'ятав до №{base or last}, "
+                     f"останній №{last}, нових: {counts.get(col, 0)}")
+    rows = db.execute("SELECT ts,col,num,owner FROM events ORDER BY ts DESC LIMIT ? OFFSET ?",
+                      (PAGE, offset)).fetchall()
+    lines.append("")
+    if not rows:
+        lines.append("Нових NFT поки немає.")
+    for ts, col, num, owner in rows:
+        t = datetime.fromtimestamp(ts).strftime("%d.%m %H:%M")
+        lines.append(f"{t} {NAME.get(col, col)} #{num}\n   {owner}\n   {link(col, num)}")
+    nav = []
+    if offset > 0:
+        nav.append(InlineKeyboardButton(text="◀️", callback_data=f"mon:{max(0, offset - PAGE)}"))
+    nav.append(InlineKeyboardButton(text=f"🔄 {offset // PAGE + 1}", callback_data=f"mon:{offset}"))
+    if offset + PAGE < total:
+        nav.append(InlineKeyboardButton(text="▶️", callback_data=f"mon:{offset + PAGE}"))
+    kb = InlineKeyboardMarkup(inline_keyboard=[nav, [InlineKeyboardButton(text="⬅️ Меню", callback_data="back")]])
+    return "\n".join(lines), kb
+
+
 @dp.message(Command("start"))
 async def start(m: Message):
     db.execute("INSERT OR IGNORE INTO subs VALUES(?)", (m.chat.id,))
     db.commit()
     await m.answer("Обери подарунок. 👀 означає, що я за ним стежу. "
-                   "Про нові номери напишу одразу, а щодоби надішлю звіт.",
+                   "Про нові номери напишу одразу, а всі нові NFT бачиш у «📡 Моніторинг».",
                    reply_markup=main_menu())
+
+
+@dp.message(Command("monitor"))
+async def monitor_cmd(m: Message):
+    text, kb = monitor_view(0)
+    await m.answer(text, reply_markup=kb, disable_web_page_preview=True)
+
+
+@dp.callback_query(F.data.startswith("mon:"))
+async def monitor_cb(c: CallbackQuery):
+    text, kb = monitor_view(int(c.data[4:]))
+    if c.message.text and c.message.text.startswith("📡"):
+        try:
+            await c.message.edit_text(text, reply_markup=kb, disable_web_page_preview=True)
+        except Exception:
+            pass
+    else:
+        await c.message.answer(text, reply_markup=kb, disable_web_page_preview=True)
+    await c.answer()
 
 
 @dp.callback_query(F.data == "back")
@@ -242,8 +308,9 @@ async def toggle_mode(c: CallbackQuery):
 @dp.callback_query(F.data.startswith("col:"))
 async def pick(c: CallbackQuery):
     slug = c.data[4:]
-    w = db.execute("SELECT last FROM watch WHERE col=?", (slug,)).fetchone()
-    status = f"Стежу. Останній відомий номер: {w[0]}" if w else "Поки не стежу"
+    w = db.execute("SELECT baseline, last FROM watch WHERE col=?", (slug,)).fetchone()
+    status = (f"Стежу. Запам'ятав номери до №{w[0] or w[1]}, останній №{w[1]}"
+              if w else "Поки не стежу")
     await c.message.answer(f"{NAME.get(slug, slug)}\nПосилання: {link(slug, 1)}\n{status}",
                            reply_markup=col_menu(slug), disable_web_page_preview=True)
     await c.answer()
@@ -254,20 +321,22 @@ async def toggle_watch(c: CallbackQuery):
     slug = c.data[6:]
     if db.execute("SELECT 1 FROM watch WHERE col=?", (slug,)).fetchone():
         db.execute("DELETE FROM watch WHERE col=?", (slug,))
+        db.execute("DELETE FROM gaps WHERE col=?", (slug,))
         db.commit()
         await c.message.answer(f"Більше не стежу за {NAME.get(slug, slug)}.")
         return await c.answer()
-    await c.answer("Шукаю поточний останній номер…")
+    await c.answer("Запам'ятовую поточні номери…")
     last = await find_frontier(slug)
     if last == 0:
         return await c.message.answer(
             f"Не знайшов сторінку {link(slug, 1)}. Можливо, у цього подарунка інша назва в посиланні. "
             "Відкрий будь-який такий подарунок у Telegram і скинь мені його посилання.")
-    db.execute("INSERT OR REPLACE INTO watch VALUES(?,?)", (slug, last))
+    db.execute("INSERT OR REPLACE INTO watch VALUES(?,?,?,?)", (slug, last, last, time.time()))
     db.commit()
     await c.message.answer(
-        f"👀 Стежу за {NAME.get(slug, slug)}. Зараз останній номер {last}: {link(slug, last)}\n"
-        f"Нові номери ({last + 1} і далі) надішлю одразу, як з'являться.")
+        f"👀 Запам'ятав {NAME.get(slug, slug)}: номери 1–{last} уже існують.\n"
+        f"Останній: {link(slug, last)}\n"
+        f"Усе, що з'явиться після цього, бот покаже як нове, у сповіщеннях і вкладці «📡 Моніторинг».")
 
 
 @dp.callback_query(F.data.startswith("num:"))
