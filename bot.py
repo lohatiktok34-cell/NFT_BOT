@@ -147,7 +147,10 @@ async def session():
     global _session
     if _session is None or _session.closed:
         _session = aiohttp.ClientSession(
-            headers={"User-Agent": "Mozilla/5.0"},
+            headers={"User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 "
+                                   "(KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1",
+                     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                     "Accept-Language": "en-US,en;q=0.9"},
             connector=aiohttp.TCPConnector(limit=CONC * 2, ttl_dns_cache=300))
     return _session
 
@@ -854,6 +857,30 @@ async def start(m: Message):
     db.commit()
     await drop(m.bot, m.chat.id, m.message_id)
     await open_home(m.bot, m.chat.id)
+
+
+@dp.message(Command("test"))
+async def test_cmd(m: Message):
+    """/test — швидка перевірка: IP бота і чи віддає t.me дані для кількох відомих NFT."""
+    s = await session()
+    lines = ["🧪 <b>Тест з'єднання</b>"]
+    try:
+        async with s.get("https://api.ipify.org", timeout=aiohttp.ClientTimeout(total=10), proxy=PROXY) as r:
+            lines.append(f"IP бота: <code>{esc(await r.text())}</code>")
+    except Exception as e:
+        lines.append(f"IP: не вдалось дізнатись ({esc(type(e).__name__)})")
+    for n in (1, 3, 6, 7):
+        try:
+            async with s.get(link("MythMask", n), timeout=aiohttp.ClientTimeout(total=20), proxy=PROXY) as r:
+                text, h = await r.text(), r.headers
+                ok = parse_gift(text, n) is not None
+                lines.append(f"MythMask-{n}: HTTP {r.status}, {len(text)} байт, {'✅ дані є' if ok else '❌ без даних'}"
+                             + (f", Retry-After {esc(h['Retry-After'])}" if "Retry-After" in h else ""))
+        except Exception as e:
+            lines.append(f"MythMask-{n}: помилка {esc(type(e).__name__)}")
+        await asyncio.sleep(1)
+    lines.append(f"Швидкість зараз: {_rps_cur:.1f} з {RPS:.0f} запитів/с")
+    await send(m.bot, m.chat.id, "\n".join(lines))
 
 
 @dp.message(Command("diag"))
