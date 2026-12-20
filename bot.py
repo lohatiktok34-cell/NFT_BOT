@@ -17,22 +17,22 @@ from aiogram.types import InlineKeyboardMarkup as KB
 from aiogram.types import Message
 
 TOKEN = os.environ["BOT_TOKEN"]
-DB_PATH = os.getenv("DB_PATH") or ("/data/gifts.db" if os.path.isdir("/data") else "gifts.db")  # якщо підключено диск /data, база лежить там
+DB_PATH = os.getenv("DB_PATH") or ("/data/gifts.db" if os.path.isdir("/data") else "gifts.db")
 OWNER_ID = int(os.getenv("OWNER_ID", "0"))            # 0 = доступний усім; інакше лише цей Telegram ID
 UTC_OFFSET = int(os.getenv("UTC_OFFSET", "2"))        # твій часовий пояс відносно UTC
 DIGEST_HOUR = int(os.getenv("DIGEST_HOUR", "9"))      # година щоденного підсумку (за твоїм часом)
-CONC = int(os.getenv("CONC", "15"))
+CONC = int(os.getenv("CONC", "12"))                   # одночасних запитів (менше = стабільніше)
 CHUNK = 200
 SCAN_LIMIT = int(os.getenv("SCAN_LIMIT", "600000"))
 STOP_AFTER_EMPTY = int(os.getenv("STOP_AFTER_EMPTY", "20000"))
-WINDOW = int(os.getenv("WINDOW", "100"))
+WINDOW = int(os.getenv("WINDOW", "30"))               # скільки номерів за останнім перевіряти вперед
 MAX_RECHECK = int(os.getenv("MAX_RECHECK", "2000"))
 MAX_PUSH = 10
 PAGE = 6
-NEW_HOURS = int(os.getenv("NEW_HOURS", "36"))     # скільки годин NFT вважається «новою»
+NEW_HOURS = int(os.getenv("NEW_HOURS", "36"))         # скільки годин NFT вважається «новою»
 MODES = {"fast": 10, "slow": 3600}
 SEM = asyncio.Semaphore(CONC)
-VSEM = asyncio.Semaphore(8)   # повільніша перевірка прогалин
+VSEM = asyncio.Semaphore(6)   # повільніша перевірка прогалин
 
 GIFTS = {
     "Ice Cream": "IceCream", "Plush Pepe": "PlushPepe", "Durov's Cap": "DurovsCap",
@@ -45,6 +45,8 @@ GIFTS = {
 NAME = {v: k for k, v in GIFTS.items()}
 
 db = sqlite3.connect(DB_PATH)
+db.execute("PRAGMA journal_mode=WAL")
+db.execute("PRAGMA synchronous=NORMAL")
 db.executescript("""
 CREATE TABLE IF NOT EXISTS watch(col TEXT PRIMARY KEY, last INTEGER, baseline INTEGER, since REAL);
 CREATE TABLE IF NOT EXISTS events(ts REAL, col TEXT, num INTEGER, owner TEXT, model TEXT, backdrop TEXT, symbol TEXT);
@@ -52,6 +54,8 @@ CREATE TABLE IF NOT EXISTS known(col TEXT, num INTEGER, PRIMARY KEY(col, num));
 CREATE TABLE IF NOT EXISTS snap(col TEXT PRIMARY KEY, frontier INTEGER, pos INTEGER, found INTEGER, done INTEGER);
 CREATE TABLE IF NOT EXISTS kv(k TEXT PRIMARY KEY, v TEXT);
 CREATE TABLE IF NOT EXISTS subs(chat_id INTEGER PRIMARY KEY);
+CREATE INDEX IF NOT EXISTS ev_ts ON events(ts);
+CREATE INDEX IF NOT EXISTS ev_col ON events(col, ts);
 """)
 for stmt in ("ALTER TABLE watch ADD COLUMN baseline INTEGER", "ALTER TABLE watch ADD COLUMN since REAL"):
     try:
@@ -104,36 +108,66 @@ def fmt_time(ts):
     return (datetime.fromtimestamp(ts, timezone.utc) + timedelta(hours=UTC_OFFSET)).strftime("%d.%m %H:%M")
 
 
+def count_known(col):
+    return db.execute("SELECT COUNT(*) FROM known WHERE col=?", (col,)).fetchone()[0]
+
+
+def max_known(col):
+    return db.execute("SELECT MAX(num) FROM known WHERE col=?", (col,)).fetchone()[0] or 0
+
+
+def reset_col(slug, unwatch=False):
+    """Повністю стирає запам'ятане для подарунка (і всі службові позначки)."""
+    for t in ("known", "snap"):
+        db.execute(f"DELETE FROM {t} WHERE col=?", (slug,))
+    for k in ("verified", "phase", "vprog", "empty", "holes_ts", "off"):
+        db.execute("DELETE FROM kv WHERE k=?", (f"{k}:{slug}",))
+    if unwatch:
+        db.execute("DELETE FROM watch WHERE col=?", (slug,))
+    else:
+        db.execute("INSERT OR REPLACE INTO snap VALUES(?,?,?,?,?)", (slug, SCAN_LIMIT, 0, 0, 0))
+    db.commit()
+
+
 # ---------- читання сторінки подарунка ----------
 ROW = re.compile(r"<tr>\s*<th[^>]*>(.*?)</th>\s*<td[^>]*>(.*?)</td>", re.S)
 TAG = re.compile(r"<[^>]+>")
 _session = None
 
+# Спільна «пауза»: якщо t.me каже «забагато запитів», ВСІ запити чекають разом
+_cool_until = 0.0
+_strikes = 0
+
 
 async def session():
     global _session
-    if _session is None:
-        _session = aiohttp.ClientSession(headers={"User-Agent": "Mozilla/5.0"})
+    if _session is None or _session.closed:
+        _session = aiohttp.ClientSession(
+            headers={"User-Agent": "Mozilla/5.0"},
+            connector=aiohttp.TCPConnector(limit=CONC * 2, ttl_dns_cache=300))
     return _session
 
 
-async def fetch_gift(col, num):
-    """dict — існує; None — немає; 'error' — збій мережі."""
-    s = await session()
-    for attempt in range(3):
-        try:
-            async with s.get(link(col, num), timeout=aiohttp.ClientTimeout(total=15)) as r:
-                if r.status in (403, 429) or r.status >= 500:
-                    await asyncio.sleep(5 * (attempt + 1))
-                    continue
-                if r.status != 200:
-                    return None
-                text = await r.text()
-            break
-        except Exception:
-            await asyncio.sleep(2)
-    else:
-        return "error"
+async def gate():
+    while True:
+        d = _cool_until - time.monotonic()
+        if d <= 0:
+            return
+        await asyncio.sleep(min(d, 3))
+
+
+def penalize(retry_after=None):
+    global _cool_until, _strikes
+    _strikes += 1
+    sec = retry_after if retry_after else min(5 * 2 ** min(_strikes, 5), 120)
+    _cool_until = max(_cool_until, time.monotonic() + sec)
+
+
+def throttled():
+    return _cool_until > time.monotonic()
+
+
+def parse_gift(text):
     rows = {}
     for k, v in ROW.findall(text):
         key = TAG.sub("", k).strip().lower()
@@ -149,8 +183,57 @@ async def fetch_gift(col, num):
     return {"owner": owner_s, "model": g("model"), "backdrop": g("backdrop"), "symbol": g("symbol")}
 
 
+async def fetch_gift(col, num):
+    """dict — існує; None — немає; 'error' — збій мережі/ліміт (треба повторити)."""
+    global _strikes
+    s = await session()
+    for attempt in range(6):
+        await gate()
+        try:
+            async with s.get(link(col, num), timeout=aiohttp.ClientTimeout(total=20)) as r:
+                st = r.status
+                if st in (403, 429) or st >= 500:
+                    ra = r.headers.get("Retry-After")
+                    penalize(int(ra) if ra and ra.isdigit() else None)
+                    continue
+                if st != 200:
+                    return None
+                text = await r.text()
+        except Exception:
+            await asyncio.sleep(1 + attempt)
+            continue
+        _strikes = 0
+        return parse_gift(text)
+    return "error"
+
+
 async def exists(col, num):
     return isinstance(await fetch_gift(col, num), dict)
+
+
+async def probe_all(col, nums, sem=SEM, rounds=3):
+    """Перевіряє номери. Повертає {num: dict|None}. Помилкові перепитує (rounds=None — доки не вийде).
+    Номери, які так і не вдалося перевірити, у результат не потрапляють."""
+    result, todo, rnd = {}, list(nums), 0
+
+    async def one(n):
+        async with sem:
+            return n, await fetch_gift(col, n)
+
+    while todo:
+        res = await asyncio.gather(*(one(n) for n in todo))
+        todo = []
+        for n, g in res:
+            if g == "error":
+                todo.append(n)
+            else:
+                result[n] = g
+        rnd += 1
+        if todo:
+            if rounds is not None and rnd >= rounds:
+                break
+            await asyncio.sleep(min(5 * rnd, 60))
+    return result
 
 
 # ---------- відправка / редагування ----------
@@ -181,6 +264,7 @@ async def push(bot, text, markup=None):
     for (cid,) in db.execute("SELECT chat_id FROM subs").fetchall():
         try:
             await send(bot, cid, text, markup)
+            await asyncio.sleep(0.05)
         except Exception as e:
             print("send error", e)
 
@@ -212,10 +296,9 @@ waiting = {}  # user_id -> що чекаємо від користувача
 def home_view():
     watched = db.execute("SELECT COUNT(*) FROM watch").fetchone()[0]
     day = db.execute("SELECT COUNT(*) FROM events WHERE ts>?", (time.time() - 86400,)).fetchone()[0]
-    snaps = [r[0] for r in db.execute("SELECT col FROM snap WHERE done=1")]
-    ready = sum(1 for c in snaps if kv_get(f"verified:{c}"))
     total_snaps = db.execute("SELECT COUNT(*) FROM snap").fetchone()[0]
-    load = f"⏳ Завантажено подарунків: <b>{ready}</b> із <b>{total_snaps}</b>\n" if ready < total_snaps else ""
+    ready = sum(1 for (c,) in db.execute("SELECT col FROM snap WHERE done=1") if kv_get(f"verified:{c}"))
+    load = f"⏳ Готово до стеження: <b>{ready}</b> із <b>{total_snaps}</b>\n" if ready < total_snaps else ""
     text = (f"🎁 <b>NFT-монітор</b>\n👀 Стежу за подарунками: <b>{watched}</b>\n{load}"
             f"🆕 Нових за добу: <b>{day}</b>\n\nОбери подарунок:")
     on = {r[0] for r in db.execute("SELECT col FROM watch")}
@@ -236,18 +319,17 @@ def home_view():
 
 
 def progress_text(slug, sn):
-    """sn = (frontier, pos, found, done). Етап 1: сканування, етап 2: перевірка порожніх клітинок."""
+    """sn = (frontier, pos, found, done). Етап 1: сканування, етап 2: повторна перевірка порожніх."""
+    wait = "\n⏸ t.me обмежив запити, чекаю і продовжу сам" if throttled() else ""
     if kv_get(f"phase:{slug}") == "verify" or (sn[3] and not kv_get(f"verified:{slug}")):
         vp = kv_get(f"vprog:{slug}")
         if vp:
             d, t = map(int, vp.split("/"))
-            return f"🔧 Етап 2/2: перевіряю порожні клітинки: <b>{d * 100 // max(t, 1)}%</b> ({d} із {t})"
+            return f"🔧 Етап 2/2: перевіряю порожні клітинки: <b>{d * 100 // max(t, 1)}%</b> ({d} із {t}){wait}"
         return "🔧 Етап 2/2: готуюсь перевіряти порожні клітинки…"
-    frontier, pos, found = min(sn[0], SCAN_LIMIT), sn[1], sn[2]
-    mx = db.execute("SELECT MAX(num) FROM known WHERE col=?", (slug,)).fetchone()[0] or 0
-    target = max(pos, min(frontier, mx + STOP_AFTER_EMPTY)) if STOP_AFTER_EMPTY else frontier
-    return (f"⏳ Етап 1/2: сканую номери: <b>{pos * 100 // max(target, 1)}%</b> "
-            f"(перевірено {pos} із ~{target}, знайдено {found})")
+    er = int(kv_get(f"empty:{slug}", 0))
+    return (f"⏳ Етап 1/2: сканую номери\n🔢 Дійшов до №<b>{sn[1]}</b>, знайдено <b>{sn[2]}</b> NFT\n"
+            f"🔚 Порожніх підряд: {er} із {STOP_AFTER_EMPTY} (стоп, коли набереться){wait}")
 
 
 def gift_view(slug):
@@ -258,7 +340,7 @@ def gift_view(slug):
     if not w:
         status = "⚪️ Не стежу"
     elif sn and sn[3] and kv_get(f"verified:{slug}"):
-        status = (f"👀 Стежу\n💾 Запам'ятав: <b>{sn[2]}</b> NFT (перевірено 1–{sn[0]})\n"
+        status = (f"👀 Стежу\n💾 Запам'ятав: <b>{count_known(slug)}</b> NFT (перевірено 1–{sn[0]})\n"
                   f"🔢 Останній номер: <b>{w[0]}</b>")
     elif sn:
         status = progress_text(slug, sn)
@@ -371,8 +453,9 @@ def filter_view(chat):
 def options_view(chat, kind):
     f = flt.get(chat, {})
     where, args = ev_where(f, skip=kind)
+    where += (" AND " if where else " WHERE ") + f"{kind}!=''"
     vals = db.execute(f"SELECT {kind}, COUNT(*) c FROM events{where} GROUP BY {kind} "
-                      f"HAVING {kind}!='' ORDER BY c DESC LIMIT 12", args).fetchall()
+                      f"ORDER BY c DESC LIMIT 12", args).fetchall()
     opts[chat] = [v[0] for v in vals]
     title = {"col": "подарунок", "model": "модель", "backdrop": "фон"}[kind]
     text = f"🔎 Обери {title}:" if vals else "Поки немає нових NFT для вибору."
@@ -425,23 +508,14 @@ def nft_card(col, num, g):
 
 # ---------- стеження ----------
 async def check_new(bot, col):
-    """Перевіряє порожні клітинки (прогалини до найбільшого номера) і вікно за ним."""
+    """Шукає нові NFT: вікно за найбільшим відомим номером + (раз на годину) частину порожніх клітинок."""
     pushed = 0
-
-    async def one(n):
-        async with SEM:
-            return n, await fetch_gift(col, n)
-
-    async def probe(nums):
-        found = []
-        for i in range(0, len(nums), CHUNK):
-            res = await asyncio.gather(*(one(n) for n in nums[i:i + CHUNK]))
-            found += [(n, g) for n, g in res if isinstance(g, dict)]
-        return found
 
     async def register(found):
         nonlocal pushed
         for n, g in sorted(found):
+            if db.execute("SELECT 1 FROM known WHERE col=? AND num=?", (col, n)).fetchone():
+                continue
             db.execute("INSERT OR IGNORE INTO known VALUES(?,?)", (col, n))
             db.execute("INSERT INTO events VALUES(?,?,?,?,?,?,?)",
                        (time.time(), col, n, g["owner"], g["model"], g["backdrop"], g["symbol"]))
@@ -459,9 +533,11 @@ async def check_new(bot, col):
         kv_set(f"holes_ts:{col}", time.time())
         off = int(kv_get(f"off:{col}", 0)) % len(holes)
         kv_set(f"off:{col}", off + MAX_RECHECK)
-        await register(await probe(holes[off:off + MAX_RECHECK]))
+        res = await probe_all(col, holes[off:off + MAX_RECHECK], VSEM, rounds=2)
+        await register([(n, g) for n, g in res.items() if isinstance(g, dict)])
     while True:
-        found = await probe(list(range(mx + 1, mx + 1 + WINDOW)))
+        res = await probe_all(col, range(mx + 1, mx + 1 + WINDOW), SEM, rounds=2)
+        found = [(n, g) for n, g in res.items() if isinstance(g, dict)]
         if not found:
             break
         await register(found)
@@ -479,19 +555,10 @@ async def verify_holes(col):
     holes = [n for n in range(1, mx + 1) if n not in have]
     kv_set(f"phase:{col}", "verify")
     kv_set(f"vprog:{col}", f"0/{len(holes)}")
-
-    async def one(n):
-        async with VSEM:
-            g = await fetch_gift(col, n)
-            if g is None:
-                await asyncio.sleep(1)
-                g = await fetch_gift(col, n)
-            return n, g
-
     added = 0
     for i in range(0, len(holes), CHUNK):
-        res = await asyncio.gather(*(one(n) for n in holes[i:i + CHUNK]))
-        hit = [(col, n) for n, g in res if isinstance(g, dict)]
+        res = await probe_all(col, holes[i:i + CHUNK], VSEM, rounds=5)
+        hit = [(col, n) for n, g in res.items() if isinstance(g, dict)]
         if hit:
             db.executemany("INSERT OR IGNORE INTO known VALUES(?,?)", hit)
             db.commit()
@@ -501,81 +568,74 @@ async def verify_holes(col):
     return added
 
 
-async def snapshot_loop(bot):
-    """Повне сканування 1..SCAN_LIMIT: запам'ятовує, які номери існують. Продовжується після перезапуску."""
-    async def one(col, n):
-        async with SEM:
-            return n, await fetch_gift(col, n)
+def still_scanning(col):
+    return bool(db.execute("SELECT 1 FROM snap WHERE col=? AND done=0", (col,)).fetchone())
 
-    while True:
-        row = db.execute("SELECT col, frontier, pos, found FROM snap WHERE done=0 LIMIT 1").fetchone()
-        if not row:
-            # старі збережені дані могли містити хибні «порожні» клітинки: перевіряємо їх один раз автоматично
-            todo = [r[0] for r in db.execute("SELECT col FROM snap WHERE done=1").fetchall()
-                    if not kv_get(f"verified:{r[0]}")]
-            if todo:
-                col = todo[0]
-                added = await verify_holes(col)
-                total = db.execute("SELECT COUNT(*) FROM known WHERE col=?", (col,)).fetchone()[0]
-                mx = db.execute("SELECT MAX(num) FROM known WHERE col=?", (col,)).fetchone()[0] or 0
-                db.execute("UPDATE snap SET found=? WHERE col=?", (total, col))
-                db.execute("UPDATE watch SET last=? WHERE col=?", (mx, col))
-                db.commit()
-                kv_set(f"verified:{col}", 1)
-                if added:
-                    await push(bot, f"🔧 <b>{esc(NAME.get(col, col))}</b>: виправив дані, тепер запам'ятано "
-                                    f"<b>{total}</b> NFT (знайшов ще {added}).")
-                    await bump_menu(bot)
-            else:
-                await asyncio.sleep(5)
-            continue
-        col, frontier, pos, found = row
-        frontier = min(frontier, SCAN_LIMIT)
-        cancelled = False
-        mx0 = db.execute("SELECT MAX(num) FROM known WHERE col=?", (col,)).fetchone()[0] or 0
-        empty_run = max(0, pos - mx0)
-        while pos < frontier:
-            if not db.execute("SELECT 1 FROM snap WHERE col=? AND done=0", (col,)).fetchone():
-                cancelled = True
-                break
-            nums = list(range(pos + 1, min(pos + CHUNK, frontier) + 1))
-            try:
-                res = await asyncio.gather(*(one(col, n) for n in nums))
-            except Exception as e:
-                print("snapshot error", e)
-                await asyncio.sleep(30)
-                continue
-            if any(g == "error" for _, g in res):
-                await asyncio.sleep(30)
-                continue
-            hit = [(col, n) for n, g in res if isinstance(g, dict)]
+
+async def scan_one(bot, col, frontier, pos):
+    """Сканує номери pos+1..frontier. Помилки мережі НЕ зупиняють сканування: збійні номери перепитуються."""
+    frontier = min(frontier, SCAN_LIMIT)
+    empty_run = max(0, pos - max_known(col))
+    while pos < frontier:
+        if not still_scanning(col):
+            return                                      # користувач вимкнув/перезапустив
+        nums = list(range(pos + 1, min(pos + CHUNK, frontier) + 1))
+        res = await probe_all(col, nums, SEM, rounds=None)
+        hit = [(col, n) for n in nums if isinstance(res.get(n), dict)]
+        for n in nums:
+            empty_run = 0 if isinstance(res.get(n), dict) else empty_run + 1
+        if hit:
             db.executemany("INSERT OR IGNORE INTO known VALUES(?,?)", hit)
-            found += len(hit)
-            pos = nums[-1]
-            for _, g in res:
-                empty_run = 0 if isinstance(g, dict) else empty_run + 1
-            if STOP_AFTER_EMPTY and empty_run >= STOP_AFTER_EMPTY:
-                frontier = pos
-                db.execute("UPDATE snap SET frontier=? WHERE col=?", (frontier, col))
-                db.commit()
-                break
-            db.execute("UPDATE snap SET pos=?, found=? WHERE col=?", (pos, found, col))
-            db.commit()
-        if cancelled:
-            continue
-        found += await verify_holes(col)
-        kv_set(f"verified:{col}", 1)
-        if not db.execute("SELECT 1 FROM snap WHERE col=?", (col,)).fetchone():
-            continue
-        db.execute("UPDATE snap SET done=1, pos=?, found=? WHERE col=?", (pos, found, col))
-        mx = db.execute("SELECT MAX(num) FROM known WHERE col=?", (col,)).fetchone()[0] or 0
-        db.execute("UPDATE watch SET last=? WHERE col=?", (mx, col))
+        pos = nums[-1]
+        kv_set(f"empty:{col}", empty_run)
+        if STOP_AFTER_EMPTY and empty_run >= STOP_AFTER_EMPTY:
+            frontier = pos
+            db.execute("UPDATE snap SET frontier=? WHERE col=?", (frontier, col))
+        db.execute("UPDATE snap SET pos=?, found=? WHERE col=?", (pos, count_known(col), col))
         db.commit()
-        holes = mx - found
-        extra = f"\nПорожніх клітинок до №{mx}: {holes}, перевірятиму їх регулярно." if holes > 0 else ""
-        await push(bot, f"✅ <b>{esc(NAME.get(col, col))}</b>: знайдено <b>{found}</b> NFT, "
-                        f"запам'ятав усі номери (перевірено 1–{frontier}).{extra}\nДалі стежу за новими.")
-        await bump_menu(bot)
+        if frontier == pos:
+            break
+    if not still_scanning(col):
+        return
+    await verify_holes(col)
+    if not db.execute("SELECT 1 FROM snap WHERE col=?", (col,)).fetchone():
+        return
+    total, mx = count_known(col), max_known(col)
+    db.execute("UPDATE snap SET done=1, pos=?, found=? WHERE col=?", (pos, total, col))
+    db.execute("UPDATE watch SET last=? WHERE col=?", (mx, col))
+    db.commit()
+    kv_set(f"verified:{col}", 1)
+    holes = mx - total
+    extra = f"\nПорожніх клітинок до №{mx}: {holes}, перевірятиму їх регулярно." if holes > 0 else ""
+    await push(bot, f"✅ <b>{esc(NAME.get(col, col))}</b>: знайдено <b>{total}</b> NFT, "
+                    f"запам'ятав усі номери (перевірено 1–{frontier}).{extra}\nДалі стежу за новими.")
+    await bump_menu(bot)
+
+
+async def snapshot_loop(bot):
+    """Повне сканування: запам'ятовує, які номери існують. Продовжується після перезапуску."""
+    while True:
+        row = db.execute("SELECT col, frontier, pos FROM snap WHERE done=0 LIMIT 1").fetchone()
+        if row:
+            await scan_one(bot, *row)
+            continue
+        # старі дані могли містити хибні «порожні» клітинки: перевіряємо їх один раз автоматично
+        todo = [r[0] for r in db.execute("SELECT col FROM snap WHERE done=1").fetchall()
+                if not kv_get(f"verified:{r[0]}")]
+        if todo:
+            col = todo[0]
+            added = await verify_holes(col)
+            total, mx = count_known(col), max_known(col)
+            db.execute("UPDATE snap SET found=? WHERE col=?", (total, col))
+            db.execute("UPDATE watch SET last=? WHERE col=?", (mx, col))
+            db.commit()
+            kv_set(f"verified:{col}", 1)
+            if added:
+                await push(bot, f"🔧 <b>{esc(NAME.get(col, col))}</b>: виправив дані, тепер запам'ятано "
+                                f"<b>{total}</b> NFT (знайшов ще {added}).")
+                await bump_menu(bot)
+        else:
+            await asyncio.sleep(5)
 
 
 async def watcher_loop(bot):
@@ -587,7 +647,7 @@ async def watcher_loop(bot):
             try:
                 await check_new(bot, col)
             except Exception as e:
-                print("watch error", col, e)
+                print("watch error", col, repr(e))
         waited = 0
         while waited < MODES[kv_get("mode", "slow")]:
             await asyncio.sleep(1)
@@ -621,6 +681,18 @@ async def digest_loop(bot):
             if chunk:
                 await push(bot, "\n".join(chunk))
         await bump_menu(bot)
+
+
+async def forever(name, fn, *args):
+    """Перезапускає фонову задачу, якщо вона впала (раніше одна помилка тихо зупиняла сканування)."""
+    while True:
+        try:
+            await fn(*args)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            print(f"{name} crashed: {e!r}, перезапуск через 10 с")
+            await asyncio.sleep(10)
 
 
 # ---------- обробники ----------
@@ -676,10 +748,7 @@ async def router(c: CallbackQuery):
     elif d.startswith("watch:"):
         slug = d[6:]
         if db.execute("SELECT 1 FROM watch WHERE col=?", (slug,)).fetchone():
-            db.execute("DELETE FROM watch WHERE col=?", (slug,))
-            for t in ("known", "snap"):
-                db.execute(f"DELETE FROM {t} WHERE col=?", (slug,))
-            db.commit()
+            reset_col(slug, unwatch=True)
             await ack("Стеження вимкнено")
         else:
             await ack("Перевіряю…")
@@ -690,8 +759,7 @@ async def router(c: CallbackQuery):
                            KB(inline_keyboard=[[B(text="⬅️ Назад", callback_data="home")]]))
                 return
             db.execute("INSERT OR REPLACE INTO watch VALUES(?,?,?,?)", (slug, 0, 0, time.time()))
-            db.execute("INSERT OR REPLACE INTO snap VALUES(?,?,?,?,?)", (slug, SCAN_LIMIT, 0, 0, 0))
-            db.commit()
+            reset_col(slug)
         await show(gift_view(slug))
     elif d.startswith("num:"):
         slug = d[4:]
@@ -727,10 +795,7 @@ async def router(c: CallbackQuery):
         await show(monitor_view(chat, int(d[4:]), True))
     elif d.startswith("rescan:"):
         slug = d[7:]
-        for t in ("known", "snap"):
-            db.execute(f"DELETE FROM {t} WHERE col=?", (slug,))
-        db.execute("INSERT OR REPLACE INTO snap VALUES(?,?,?,?,?)", (slug, SCAN_LIMIT, 0, 0, 0))
-        db.commit()
+        reset_col(slug)
         await ack("Пересканую з нуля…")
         await show(gift_view(slug))
     elif d.startswith("nums:"):
@@ -743,7 +808,7 @@ async def router(c: CallbackQuery):
                 continue
             if await exists(slug, 1):
                 db.execute("INSERT OR REPLACE INTO watch VALUES(?,?,?,?)", (slug, 0, 0, time.time()))
-                db.execute("INSERT OR REPLACE INTO snap VALUES(?,?,?,?,?)", (slug, SCAN_LIMIT, 0, 0, 0))
+                reset_col(slug)
                 added.append(name)
             else:
                 bad.append(name)
@@ -824,10 +889,14 @@ async def on_text(m: Message):
 
 async def main():
     bot = Bot(TOKEN)
-    asyncio.create_task(watcher_loop(bot))
-    asyncio.create_task(snapshot_loop(bot))
-    asyncio.create_task(digest_loop(bot))
-    await dp.start_polling(bot)
+    tasks = [asyncio.create_task(forever("watcher", watcher_loop, bot)),
+             asyncio.create_task(forever("snapshot", snapshot_loop, bot)),
+             asyncio.create_task(forever("digest", digest_loop, bot))]
+    try:
+        await dp.start_polling(bot)
+    finally:
+        for t in tasks:
+            t.cancel()
 
 
 if __name__ == "__main__":
