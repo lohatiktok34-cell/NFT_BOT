@@ -23,7 +23,7 @@ UTC_OFFSET = int(os.getenv("UTC_OFFSET", "2"))        # твій часовий 
 DIGEST_HOUR = int(os.getenv("DIGEST_HOUR", "9"))      # година щоденного підсумку (за твоїм часом)
 CONC = int(os.getenv("CONC", "15"))
 CHUNK = 200
-SCAN_LIMIT = int(os.getenv("SCAN_LIMIT", "1000000"))
+SCAN_LIMIT = int(os.getenv("SCAN_LIMIT", "600000"))
 STOP_AFTER_EMPTY = int(os.getenv("STOP_AFTER_EMPTY", "20000"))
 WINDOW = int(os.getenv("WINDOW", "100"))
 MAX_RECHECK = int(os.getenv("MAX_RECHECK", "2000"))
@@ -507,6 +507,7 @@ async def snapshot_loop(bot):
                 await asyncio.sleep(5)
             continue
         col, frontier, pos, found = row
+        frontier = min(frontier, SCAN_LIMIT)
         cancelled = False
         empty_run = 0
         while pos < frontier:
