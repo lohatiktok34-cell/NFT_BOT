@@ -21,11 +21,12 @@ DB_PATH = os.getenv("DB_PATH") or ("/data/gifts.db" if os.path.isdir("/data") el
 OWNER_ID = int(os.getenv("OWNER_ID", "0"))            # 0 = доступний усім; інакше лише цей Telegram ID
 UTC_OFFSET = int(os.getenv("UTC_OFFSET", "2"))        # твій часовий пояс відносно UTC
 DIGEST_HOUR = int(os.getenv("DIGEST_HOUR", "9"))      # година щоденного підсумку (за твоїм часом)
-CONC = int(os.getenv("CONC", "5"))
+CONC = int(os.getenv("CONC", "20"))
 CHUNK = 200
 SCAN_LIMIT = int(os.getenv("SCAN_LIMIT", "600000"))
-STOP_AFTER_EMPTY = int(os.getenv("STOP_AFTER_EMPTY", "20000"))
-WINDOW = int(os.getenv("WINDOW", "5"))
+STOP_AFTER_EMPTY = int(os.getenv("STOP_AFTER_EMPTY", "0"))   # 0 = перебирати всі номери до SCAN_LIMIT; N = зупинитись після N порожніх підряд
+SCAN_MODE = os.getenv("SCAN_MODE", "full")           # full = перебір кожного номера (як раніше); frontier = лише пошук останнього номера
+WINDOW = int(os.getenv("WINDOW", "10"))
 MAX_RECHECK = int(os.getenv("MAX_RECHECK", "2000"))
 MAX_PUSH = 10
 PAGE = 6
@@ -268,6 +269,12 @@ def home_view():
 
 
 def progress_text(slug, sn):
+    if SCAN_MODE == "full":
+        frontier, pos, found = min(sn[0], SCAN_LIMIT), sn[1], sn[2]
+        mx = db.execute("SELECT MAX(num) FROM known WHERE col=?", (slug,)).fetchone()[0] or 0
+        target = max(pos, min(frontier, mx + STOP_AFTER_EMPTY)) if STOP_AFTER_EMPTY else frontier
+        return (f"⏳ Сканую номери: <b>{pos * 100 // max(target, 1)}%</b> "
+                f"(перевірено {pos} із {target}, знайдено {found})")
     lo = kv_get(f"flo:{slug}")
     t = f"🔎 Шукаю останній номер (шукаю до №{SCAN_LIMIT})…"
     if lo:
@@ -566,10 +573,88 @@ def fill_known(col, upto):
     db.commit()
 
 
+async def scan_full(bot, col):
+    """Перебір кожного номера 1..SCAN_LIMIT (як у ранній версії). Продовжується після перезапуску."""
+    async def one(n):
+        async with SEM:
+            return n, await fetch_gift(col, n)
+
+    row = db.execute("SELECT frontier, pos, found FROM snap WHERE col=? AND done=0", (col,)).fetchone()
+    if not row:
+        return
+    frontier, pos, found = min(row[0], SCAN_LIMIT), row[1], row[2]
+    mx0 = db.execute("SELECT MAX(num) FROM known WHERE col=?", (col,)).fetchone()[0] or 0
+    empty_run = max(0, pos - mx0)
+    while pos < frontier:
+        if not db.execute("SELECT 1 FROM snap WHERE col=? AND done=0", (col,)).fetchone():
+            return  # стеження вимкнули
+        nums = list(range(pos + 1, min(pos + CHUNK, frontier) + 1))
+        mx = db.execute("SELECT MAX(num) FROM known WHERE col=?", (col,)).fetchone()[0] or 0
+        hitset, pending = set(), nums
+        for attempt in range(8):
+            if attempt:
+                await asyncio.sleep(min(30 * attempt, 120))
+            canary_before = isinstance(await fetch_gift(col, 1), dict)
+            try:
+                cur = await asyncio.gather(*(one(n) for n in pending))
+            except Exception as e:
+                print("scan error", e)
+                continue
+            hitset |= {n for n, g in cur if isinstance(g, dict)}
+            errored = {n for n, g in cur if g == "error"}
+            canary_after = isinstance(await fetch_gift(col, 1), dict)
+            top = max([mx] + list(hitset))
+            # номери йдуть підряд: «порожнє» нижче знайденого номера означає, що Telegram нас обмежив
+            if canary_before and canary_after:
+                pending = [n for n in nums if n not in hitset and (n < top or n in errored)]
+            else:
+                pending = [n for n in nums if n not in hitset]  # блокування: перевіряємо все неперевірене ще раз
+            if not pending and canary_before and canary_after:
+                break
+        hit_rows = [(col, n) for n in nums if n in hitset]
+        db.executemany("INSERT OR IGNORE INTO known VALUES(?,?)", hit_rows)
+        found += len(hit_rows)
+        pos = nums[-1]
+        for n in nums:
+            empty_run = 0 if n in hitset else empty_run + 1
+        if STOP_AFTER_EMPTY and empty_run >= STOP_AFTER_EMPTY:
+            frontier = pos
+            db.execute("UPDATE snap SET frontier=? WHERE col=?", (frontier, col))
+        db.execute("UPDATE snap SET pos=?, found=? WHERE col=?", (pos, found, col))
+        db.commit()
+        if STOP_AFTER_EMPTY and empty_run >= STOP_AFTER_EMPTY:
+            break
+    mx = db.execute("SELECT MAX(num) FROM known WHERE col=?", (col,)).fetchone()[0] or 0
+    total = db.execute("SELECT COUNT(*) FROM known WHERE col=?", (col,)).fetchone()[0]
+    db.execute("UPDATE snap SET done=1, frontier=?, pos=?, found=? WHERE col=?", (frontier, pos, total, col))
+    db.execute("UPDATE watch SET last=? WHERE col=?", (mx, col))
+    db.commit()
+    kv_set(f"fixed:{col}", 1)
+    holes = mx - total
+    extra = f"\nПорожніх клітинок до №{mx}: {holes}, перевірятиму їх регулярно." if holes > 0 else ""
+    await push(bot, f"✅ <b>{esc(NAME.get(col, col))}</b>: знайдено <b>{total}</b> NFT, запам'ятав усі номери "
+                    f"(перевірено 1–{frontier}).{extra}\nДалі стежу за новими.")
+    await bump_menu(bot)
+
+
 async def snapshot_loop(bot):
     """Знаходить останній номер кожного подарунка й запам'ятовує, що всі номери до нього існують."""
     while True:
         row = db.execute("SELECT col FROM snap WHERE done=0 LIMIT 1").fetchone()
+        if SCAN_MODE == "full":
+            if row:
+                await scan_full(bot, row[0])
+                continue
+            stale = [r[0] for r in db.execute("SELECT col FROM snap WHERE done=1").fetchall()
+                     if not kv_get(f"fixed:{r[0]}")]
+            if stale:  # дані з хибних версій: скидаємо й скануємо наново
+                for c in stale:
+                    db.execute("DELETE FROM known WHERE col=?", (c,))
+                    db.execute("UPDATE snap SET done=0, pos=0, found=0, frontier=? WHERE col=?", (SCAN_LIMIT, c))
+                db.commit()
+                continue
+            await asyncio.sleep(5)
+            continue
         if row:
             col = row[0]
         else:  # старі збережені дані могли бути хибними: перераховуємо їх один раз
