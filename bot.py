@@ -26,6 +26,7 @@ CHUNK = 200
 SCAN_LIMIT = int(os.getenv("SCAN_LIMIT", "600000"))
 STOP_AFTER_EMPTY = int(os.getenv("STOP_AFTER_EMPTY", "0"))   # 0 = перебирати всі номери до SCAN_LIMIT; N = зупинитись після N порожніх підряд
 SCAN_MODE = os.getenv("SCAN_MODE", "full")           # full = перебір кожного номера (як раніше); frontier = лише пошук останнього номера
+VERIFY = os.getenv("VERIFY", "0") == "1"             # 1 = контрольні запити й повтори (надійніше, але у 3–5 разів повільніше)
 WINDOW = int(os.getenv("WINDOW", "10"))
 MAX_RECHECK = int(os.getenv("MAX_RECHECK", "2000"))
 MAX_PUSH = 10
@@ -496,7 +497,10 @@ async def check_new(bot, col):
         kv_set(f"holes_ts:{col}", time.time())
         off = int(kv_get(f"off:{col}", 0)) % len(holes)
         kv_set(f"off:{col}", off + MAX_RECHECK)
-        await register(await probe(holes[off:off + MAX_RECHECK]))
+        got = await probe(holes[off:off + MAX_RECHECK])
+        if got:  # номер нижче максимального — це пропущений під час сканування, а не новий: додаємо тихо
+            db.executemany("INSERT OR IGNORE INTO known VALUES(?,?)", [(col, n) for n, _ in got])
+            db.commit()
     while True:
         found = await probe(list(range(mx + 1, mx + 1 + WINDOW)))
         if not found:
@@ -574,7 +578,8 @@ def fill_known(col, upto):
 
 
 async def scan_full(bot, col):
-    """Перебір кожного номера 1..SCAN_LIMIT (як у ранній версії). Продовжується після перезапуску."""
+    """Перебір кожного номера 1..SCAN_LIMIT. VERIFY=0: швидко, без контрольних запитів і повторів.
+    VERIFY=1: надійніше (контрольні запити до №1 і повтори), але у 3–5 разів повільніше."""
     async def one(n):
         async with SEM:
             return n, await fetch_gift(col, n)
@@ -589,28 +594,39 @@ async def scan_full(bot, col):
         if not db.execute("SELECT 1 FROM snap WHERE col=? AND done=0", (col,)).fetchone():
             return  # стеження вимкнули
         nums = list(range(pos + 1, min(pos + CHUNK, frontier) + 1))
-        mx = db.execute("SELECT MAX(num) FROM known WHERE col=?", (col,)).fetchone()[0] or 0
-        hitset, pending = set(), nums
-        for attempt in range(8):
-            if attempt:
-                await asyncio.sleep(min(30 * attempt, 120))
-            canary_before = isinstance(await fetch_gift(col, 1), dict)
-            try:
-                cur = await asyncio.gather(*(one(n) for n in pending))
-            except Exception as e:
-                print("scan error", e)
-                continue
-            hitset |= {n for n, g in cur if isinstance(g, dict)}
-            errored = {n for n, g in cur if g == "error"}
-            canary_after = isinstance(await fetch_gift(col, 1), dict)
-            top = max([mx] + list(hitset))
-            # номери йдуть підряд: «порожнє» нижче знайденого номера означає, що Telegram нас обмежив
-            if canary_before and canary_after:
-                pending = [n for n in nums if n not in hitset and (n < top or n in errored)]
-            else:
-                pending = [n for n in nums if n not in hitset]  # блокування: перевіряємо все неперевірене ще раз
-            if not pending and canary_before and canary_after:
-                break
+        if not VERIFY:
+            cur = await asyncio.gather(*(one(n) for n in nums))
+            hitset = {n for n, g in cur if isinstance(g, dict)}
+            errored = [n for n, g in cur if g == "error"]
+            if errored:  # мережеві збої перепитуємо один раз
+                await asyncio.sleep(3)
+                cur = await asyncio.gather(*(one(n) for n in errored))
+                hitset |= {n for n, g in cur if isinstance(g, dict)}
+        else:
+            mx = db.execute("SELECT MAX(num) FROM known WHERE col=?", (col,)).fetchone()[0] or 0
+            hitset, pending = set(), nums
+            for attempt in range(3):
+                if attempt:
+                    await asyncio.sleep(4 * attempt)
+                canary_before = isinstance(await fetch_gift(col, 1), dict)
+                try:
+                    cur = await asyncio.gather(*(one(n) for n in pending))
+                except Exception as e:
+                    print("scan error", e)
+                    continue
+                hitset |= {n for n, g in cur if isinstance(g, dict)}
+                errored = {n for n, g in cur if g == "error"}
+                canary_after = isinstance(await fetch_gift(col, 1), dict)
+                top = max([mx] + list(hitset))
+                # номери йдуть підряд: «порожнє» нижче знайденого номера означає, що Telegram нас обмежив
+                if canary_before and canary_after:
+                    pending = [n for n in nums if n not in hitset and (n < top or n in errored)]
+                else:
+                    pending = [n for n in nums if n not in hitset]  # блокування: перевіряємо все неперевірене ще раз
+                if not pending and canary_before and canary_after:
+                    break
+                if not (canary_before and canary_after):
+                    await asyncio.sleep(20)  # схоже на блокування: коротка пауза
         hit_rows = [(col, n) for n in nums if n in hitset]
         db.executemany("INSERT OR IGNORE INTO known VALUES(?,?)", hit_rows)
         found += len(hit_rows)
