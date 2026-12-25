@@ -24,7 +24,7 @@ DIGEST_HOUR = int(os.getenv("DIGEST_HOUR", "9"))      # година щоден�
 CONC = int(os.getenv("CONC", "20"))
 CHUNK = 200
 SCAN_LIMIT = int(os.getenv("SCAN_LIMIT", "600000"))
-STOP_AFTER_EMPTY = int(os.getenv("STOP_AFTER_EMPTY", "20000"))   # 0 = перебирати всі номери до SCAN_LIMIT; N = зупинитись після N порожніх підряд
+STOP_AFTER_EMPTY = int(os.getenv("STOP_AFTER_EMPTY", "0"))   # 0 = перебирати всі номери до SCAN_LIMIT; N = зупинитись після N порожніх підряд
 VERIFY = os.getenv("VERIFY", "0") == "1"             # 1 = контрольні запити й повтори (надійніше, але у 3–5 разів повільніше)
 SCAN_MODE = os.getenv("SCAN_MODE", "full")           # full = перебір кожного номера (як раніше); frontier = лише пошук останнього номера
 WINDOW = int(os.getenv("WINDOW", "3"))
