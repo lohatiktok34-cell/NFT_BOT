@@ -4,7 +4,7 @@ Telegram-бот: стежить за новими NFT-подарунками.
 фільтри, статистика, щоденний підсумок.
 Запуск: BOT_TOKEN=xxx python bot.py
 """
-import asyncio, html, os, re, sqlite3, time
+import asyncio, html, json, os, re, sqlite3, time
 from datetime import datetime, timedelta, timezone
 
 import aiohttp
@@ -38,8 +38,6 @@ VSEM = asyncio.Semaphore(8)   # повільніша перевірка прог
 
 GIFT_NAMES = """Durov's Cap
 Plush Pepe
-TON Crystal
-Telegram Star Badge
 Neon Heart
 Diamond Dog
 Cyber Owl
@@ -200,6 +198,25 @@ async def conn_test():
     return "\n".join(lines)
 
 
+def base_name(text):
+    """«Rifle Green 1.5%» -> «Rifle Green»"""
+    return re.sub(r"\s*[\d.,]+\s*[%‰]?\s*$", "", (text or "").strip()).strip()
+
+
+def bd_selected():
+    try:
+        return list(json.loads(kv_get("bd_sel", "[]")))
+    except Exception:
+        return []
+
+
+def bd_allowed(backdrop):
+    sel = bd_selected()
+    if not sel:
+        return True
+    return base_name(backdrop).lower() in {x.lower() for x in sel}
+
+
 def local_now():
     return datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(hours=UTC_OFFSET)
 
@@ -335,7 +352,8 @@ def home_view(page=0):
     rows = [[B(text="📡 Моніторинг", callback_data="mon:0"), B(text="📊 Статистика", callback_data="stat")],
             [B(text="👀 Стежити за всіма подарунками", callback_data="watchall")],
             [B(text="🔍 Власник за посиланням", callback_data="find")],
-            [B(text="🧪 Тест з'єднання", callback_data="test"), B(text="🔎 Знайти подарунок", callback_data="gs")]]
+            [B(text="🧪 Тест з'єднання", callback_data="test"), B(text="🔎 Знайти подарунок", callback_data="gs")],
+            [B(text="⚙️ Налаштування", callback_data="set")]]
     pages = max(1, (len(GIFT_ITEMS) + PER_PAGE - 1) // PER_PAGE)
     page = max(0, min(page, pages - 1))
     row = []
@@ -511,6 +529,63 @@ def options_view(chat, kind):
     return text, KB(inline_keyboard=rows)
 
 
+bd_opts = {}
+BD_PER_PAGE = 12
+
+
+def settings_view():
+    sel = bd_selected()
+    text = "⚙️ <b>Налаштування</b>\n\n🖼 Фони для сповіщень: " + (", ".join(esc(x) for x in sel) if sel else "усі")
+    if sel:
+        text += ("\n\nПро нові NFT з іншими фонами сповіщень не буде, "
+                 "але вони все одно з'являться в «📡 Моніторинг».")
+    rows = [[B(text="🖼 Вибрати фони", callback_data="bds:0")]]
+    if sel:
+        rows.append([B(text="✖️ Сповіщати про всі фони", callback_data="bdx")])
+    rows.append([B(text="⬅️ Меню", callback_data="home")])
+    return text, KB(inline_keyboard=rows)
+
+
+def bd_view(chat, page=0):
+    sel = {x.lower() for x in bd_selected()}
+    cnt = {}
+    for (b,) in db.execute("SELECT backdrop FROM events WHERE backdrop!=''"):
+        k = base_name(b)
+        if k:
+            cnt[k] = cnt.get(k, 0) + 1
+    names = list(cnt)
+    low_names = {x.lower() for x in names}
+    for x in bd_selected():  # вибрані вручну фони без збігів у знайдених NFT теж показуємо (без дублів)
+        if x.lower() not in low_names:
+            names.append(x)
+            low_names.add(x.lower())
+    names.sort(key=lambda x: (-cnt.get(x, 0), x.lower()))
+    bd_opts[chat] = names
+    pages = max(1, (len(names) + BD_PER_PAGE - 1) // BD_PER_PAGE)
+    page = max(0, min(page, pages - 1))
+    text = ("🖼 <b>Фони NFT</b>\nНатискай, щоб увімкнути чи вимкнути фон. Сповіщення приходитимуть лише про "
+            "вибрані фони. Якщо нічого не вибрано, приходять про всі.")
+    if not names:
+        text += "\n\nПоки не знайдено жодної NFT. Додай фон вручну."
+    rows, row = [], []
+    for i, name in enumerate(names[page * BD_PER_PAGE:(page + 1) * BD_PER_PAGE]):
+        idx = page * BD_PER_PAGE + i
+        label = ("✅ " if name.lower() in sel else "⬜ ") + name + (f" ({cnt[name]})" if name in cnt else "")
+        row.append(B(text=label, callback_data=f"bdt:{idx}"))
+        if len(row) == 2:
+            rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
+    if pages > 1:
+        rows.append([B(text="◀️", callback_data=f"bds:{(page - 1) % pages}"),
+                     B(text=f"📄 {page + 1}/{pages}", callback_data=f"bds:{page}"),
+                     B(text="▶️", callback_data=f"bds:{(page + 1) % pages}")])
+    rows.append([B(text="➕ Додати фон", callback_data="bda"), B(text="✖️ Скинути", callback_data="bdx")])
+    rows.append([B(text="⬅️ Налаштування", callback_data="set")])
+    return text, KB(inline_keyboard=rows)
+
+
 def stats_view():
     now = time.time()
     d, w = now - 86400, now - 7 * 86400
@@ -578,6 +653,8 @@ async def check_new(bot, col):
             db.execute("INSERT OR IGNORE INTO known VALUES(?,?)", (col, n))
             db.execute("INSERT INTO events VALUES(?,?,?,?,?,?,?)",
                        (time.time(), col, n, g["owner"], g["model"], g["backdrop"], g["symbol"]))
+            if not bd_allowed(g["backdrop"]):
+                continue  # фон не вибрано в налаштуваннях: без сповіщення, але в «Моніторинг» запис є
             pushed += 1
             if pushed <= MAX_PUSH:
                 text, mk = nft_card(col, n, g)
@@ -1008,6 +1085,31 @@ async def router(c: CallbackQuery):
         await show(("🔍 <b>Власник за посиланням</b>\nНадішли посилання на NFT, наприклад\n"
                     "<code>https://t.me/nft/PlushPepe-123</code>",
                     KB(inline_keyboard=[[B(text="⬅️ Меню", callback_data="home")]])))
+    elif d == "set":
+        await show(settings_view())
+    elif d.startswith("bds:"):
+        await show(bd_view(chat, int(d[4:])))
+    elif d.startswith("bdt:"):
+        idx = int(d[4:])
+        try:
+            name = bd_opts[chat][idx]
+        except (KeyError, IndexError):
+            name = None
+        if name:
+            sel = bd_selected()
+            if name.lower() in {x.lower() for x in sel}:
+                sel = [x for x in sel if x.lower() != name.lower()]
+            else:
+                sel.append(name)
+            kv_set("bd_sel", json.dumps(sel, ensure_ascii=False))
+        await show(bd_view(chat, idx // BD_PER_PAGE))
+    elif d == "bdx":
+        kv_set("bd_sel", "[]")
+        await show(bd_view(chat, 0))
+    elif d == "bda":
+        waiting[c.from_user.id] = {"kind": "bd", "chat": chat, "msg": mid}
+        await show(("🖼 Напиши назву фону (можна кілька через кому), наприклад <code>Rifle Green</code>",
+                    KB(inline_keyboard=[[B(text="⬅️ Назад", callback_data="bds:0")]])))
     elif d.startswith("hp:"):
         await show(home_view(int(d[3:])))
     elif d == "gs":
@@ -1076,6 +1178,17 @@ async def on_text(m: Message):
         rows.append([B(text="🔎 Ще пошук", callback_data="gs"), B(text="⬅️ Меню", callback_data="home")])
         text = f"🔎 Знайдено: <b>{len(hits)}</b>" if hits else "Нічого не знайшов. Спробуй іншу назву."
         await edit(bot, w["chat"], w["msg"], text, KB(inline_keyboard=rows))
+    elif w["kind"] == "bd":
+        sel = bd_selected()
+        low = {x.lower() for x in sel}
+        for part in re.split(r"[,\n]", txt):
+            nm = base_name(part)
+            if nm and nm.lower() not in low:
+                sel.append(nm)
+                low.add(nm.lower())
+        kv_set("bd_sel", json.dumps(sel, ensure_ascii=False))
+        text, markup = bd_view(w["chat"], 0)
+        await edit(bot, w["chat"], w["msg"], text, markup)
     elif w["kind"] == "owner":
         flt.setdefault(w["chat"], {})["owner"] = txt.lstrip("@")
         text, markup = monitor_view(w["chat"], 0)
