@@ -34,7 +34,6 @@ PAGE = 6
 NEW_HOURS = int(os.getenv("NEW_HOURS", "36"))     # скільки годин NFT вважається «новою»
 MODES = {"fast": 10, "slow": 3600}
 SEM = asyncio.Semaphore(CONC)
-VSEM = asyncio.Semaphore(8)   # повільніша перевірка прогалин
 
 GIFT_NAMES = """Durov's Cap
 Plush Pepe
@@ -162,42 +161,6 @@ def owner_tag(o):
     return f"@{m.group(1)}" if m else None
 
 
-def tag_line(o):
-    t = owner_tag(o)
-    return f" (<code>{esc(t)}</code>)" if t else ""
-
-
-async def raw_probe(col, n):
-    s = await session()
-    try:
-        async with s.get(link(col, n), timeout=aiohttp.ClientTimeout(total=15)) as r:
-            text = await r.text()
-            ok = bool(re.search(r"<th[^>]*>\s*model\s*</th>", text, re.I))
-            return r.status, len(text.encode()), ok
-    except Exception:
-        return 0, 0, False
-
-
-async def conn_test():
-    row = db.execute("SELECT col FROM watch LIMIT 1").fetchone()
-    slug = row[0] if row else "PlushPepe"
-    lines = ["🧪 <b>Тест з'єднання</b>"]
-    try:
-        s = await session()
-        async with s.get("https://api.ipify.org", timeout=aiohttp.ClientTimeout(total=10)) as r:
-            lines.append(f"IP бота: {esc(await r.text())}")
-    except Exception:
-        lines.append("IP бота: не вдалося визначити")
-    for n in (1, 2, 3):
-        st, size, ok = await raw_probe(slug, n)
-        lines.append(f"{esc(slug)}-{n}: HTTP {st}, {size} байт, {'✅ дані є' if ok else '❌ без даних'}")
-    marks = ""
-    for _ in range(5):
-        marks += "✅" if (await raw_probe(slug, 1))[2] else "❌"
-    lines.append(f"{esc(slug)}-1, 5 спроб підряд: {marks}")
-    return "\n".join(lines)
-
-
 def base_name(text):
     """«Rifle Green 1.5%» -> «Rifle Green»"""
     return re.sub(r"\s*[\d.,]+\s*[%‰]?\s*$", "", (text or "").strip()).strip()
@@ -273,6 +236,22 @@ async def fetch_gift(col, num):
 
 async def exists(col, num):
     return isinstance(await fetch_gift(col, num), dict)
+
+
+def set_blocked(col, on):
+    kv_set(f"blocked:{col}", int(time.time()) if on else 0)
+
+
+async def wait_unblocked(col):
+    """Контрольний запит до №1: якщо Telegram блокує (даних немає), чекаємо 1 хвилину і перевіряємо знову."""
+    was = False
+    while not await exists(col, 1):
+        if not was:
+            was = True
+            set_blocked(col, True)
+        await asyncio.sleep(60)
+    if was:
+        set_blocked(col, False)
 
 
 async def exists_retry(col, num=1, tries=3):
@@ -374,17 +353,18 @@ def home_view(page=0):
 
 
 def progress_text(slug, sn):
+    blocked = "\n⏸ Telegram обмежує запити, чекаю 1 хв і повторю" if int(kv_get(f"blocked:{slug}", 0) or 0) else ""
     if SCAN_MODE == "full":
         frontier, pos, found = min(sn[0], SCAN_LIMIT), sn[1], sn[2]
         mx = db.execute("SELECT MAX(num) FROM known WHERE col=?", (slug,)).fetchone()[0] or 0
         target = max(pos, min(frontier, mx + STOP_AFTER_EMPTY)) if STOP_AFTER_EMPTY else frontier
         return (f"⏳ Сканую номери: <b>{pos * 100 // max(target, 1)}%</b> "
-                f"(перевірено {pos} із {target}, знайдено {found})")
+                f"(перевірено {pos} із {target}, знайдено {found}){blocked}")
     lo = kv_get(f"flo:{slug}")
     t = f"🔎 Шукаю останній номер (шукаю до №{SCAN_LIMIT})…"
     if lo:
         t += f"\nПідтверджено вже до №{lo}"
-    return t
+    return t + blocked
 
 
 def gift_view(slug):
@@ -773,11 +753,14 @@ async def scan_full(bot, col):
         return
     mx0 = db.execute("SELECT MAX(num) FROM known WHERE col=?", (col,)).fetchone()[0] or 0
     empty_run = max(0, pos - mx0)
+    size, ok_streak = CHUNK, 0
     while pos < frontier:
         if not db.execute("SELECT 1 FROM snap WHERE col=? AND done=0", (col,)).fetchone():
             return  # стеження вимкнули
-        nums = list(range(pos + 1, min(pos + CHUNK, frontier) + 1))
+        nums = list(range(pos + 1, min(pos + size, frontier) + 1))
         if not VERIFY:
+            await wait_unblocked(col)  # перед шматком: Telegram не блокує? Якщо блокує, чекаємо 1 хв
+            mx = db.execute("SELECT MAX(num) FROM known WHERE col=?", (col,)).fetchone()[0] or 0
             cur = await asyncio.gather(*(one(n) for n in nums))
             hitset = {n for n, g in cur if isinstance(g, dict)}
             errored = [n for n, g in cur if g == "error"]
@@ -785,6 +768,22 @@ async def scan_full(bot, col):
                 await asyncio.sleep(3)
                 cur = await asyncio.gather(*(one(n) for n in errored))
                 hitset |= {n for n, g in cur if isinstance(g, dict)}
+            if not await exists(col, 1):  # після шматка Telegram почав блокувати: результати не беремо
+                set_blocked(col, True)
+                size, ok_streak = max(20, size // 2), 0
+                await asyncio.sleep(60)
+                continue
+            for _ in range(3):  # номери йдуть підряд: «порожнє» нижче знайденого — підозріле, перепитуємо
+                top = max([mx] + list(hitset))
+                gaps = [n for n in nums if n not in hitset and n < top]
+                if not gaps:
+                    break
+                await asyncio.sleep(5)
+                cur = await asyncio.gather(*(one(n) for n in gaps))
+                hitset |= {n for n, g in cur if isinstance(g, dict)}
+            ok_streak += 1
+            if ok_streak >= 3 and size < CHUNK:
+                size, ok_streak = min(CHUNK, size * 2), 0
         else:
             mx = db.execute("SELECT MAX(num) FROM known WHERE col=?", (col,)).fetchone()[0] or 0
             hitset, pending = set(), nums
@@ -1196,6 +1195,12 @@ async def on_text(m: Message):
 
 
 async def main():
+    if SCAN_MODE == "frontier" and not kv_get("frontier_migrated"):
+        for (c,) in db.execute("SELECT col FROM snap WHERE done=1").fetchall():
+            db.execute("DELETE FROM known WHERE col=?", (c,))
+            db.execute("UPDATE snap SET done=0, pos=0, found=0, frontier=? WHERE col=?", (SCAN_LIMIT, c))
+        db.commit()
+        kv_set("frontier_migrated", 1)
     bot = Bot(TOKEN)
     asyncio.create_task(watcher_loop(bot))
     asyncio.create_task(snapshot_loop(bot))
